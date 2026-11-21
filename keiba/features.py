@@ -158,7 +158,12 @@ def load_raw(engine, start: str | None = None, end: str | None = None) -> pd.Dat
     if end:
         sql += " AND r.date <= :end"
         params["end"] = end
-    return db.read_sql(engine, sql, params)
+    df = db.read_sql(engine, sql, params)
+    # 結果がまだ無いレース（JRA-VAN の出馬表データなど）は、全馬「負け」と誤って学習しないよう除く
+    if len(df):
+        done = df.groupby("race_id")["finish_pos"].transform(lambda s: s.notna().any())
+        df = df[done].reset_index(drop=True)
+    return df
 
 
 def load_base(engine, start: str | None = None, end: str | None = None,
