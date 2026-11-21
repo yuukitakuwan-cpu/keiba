@@ -169,13 +169,29 @@ model_runs = Table(
     Column("note", Text),
 )
 
+# 調教タイム（JRA-VAN の坂路 HC・ウッドチップ WC）。タイムは秒
+trainings = Table(
+    "trainings", metadata,
+    Column("horse_id", String(12), primary_key=True),
+    Column("date", String(10), primary_key=True, comment="調教日 YYYY-MM-DD"),
+    Column("time", String(4), primary_key=True, comment="調教時刻 hhmm"),
+    Column("kind", String(4), primary_key=True, comment="坂路 / ウッド"),
+    Column("center", String(4), comment="美浦 / 栗東"),
+    Column("course", String(4), comment="ウッドのコース A〜E"),
+    Column("t4f", Float), Column("t3f", Float), Column("t2f", Float), Column("t1f", Float),
+    Column("t5f", Float), Column("t6f", Float),
+)
+Index("ix_trainings_horse_date", trainings.c.horse_id, trainings.c.date)
+
 _engines: dict[str, Engine] = {}
 
 
 def get_engine(cfg: dict | None = None, url: str | None = None) -> Engine:
     url = url or database_url(cfg or load_config())
     if url not in _engines:
-        eng = create_engine(url, future=True)
+        # SQLite は書き込みが1本ずつなので、他の処理（取得中など）が書いている間は最大60秒待つ
+        kw = {"connect_args": {"timeout": 60}} if url.startswith("sqlite") else {}
+        eng = create_engine(url, future=True, **kw)
         if eng.dialect.name == "sqlite":
             with eng.begin() as c:
                 c.execute(text("PRAGMA journal_mode=WAL"))

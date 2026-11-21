@@ -136,6 +136,18 @@ def cmd_weekly(a) -> None:
     print(f"レポート: {weekly()}")
 
 
+def cmd_jravan(a) -> None:
+    from .config import load_config
+    from .jravan.download import DEFAULT_SPECS, import_file, run
+    cfg = load_config(a.config)
+    if a.import_file:
+        print(json.dumps(import_file(__import__("pathlib").Path(a.import_file), cfg), ensure_ascii=False))
+        return
+    specs = tuple(x.strip().upper() for x in a.spec.split(",")) if a.spec else DEFAULT_SPECS
+    res = run(specs, setup=a.setup, since=a.since, cfg=cfg)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def cmd_reparse(a) -> None:
     from .collect import Collector
     from .config import load_config
@@ -196,6 +208,13 @@ def main(argv=None) -> None:
 
     w = sub.add_parser("weekly", help="結果の取り込み→答え合わせ→再学習（日曜の夜用）")
     w.set_defaults(func=cmd_weekly)
+
+    jv = sub.add_parser("jravan", help="JRA-VAN Data Lab.（JV-Link）からデータを取り込む")
+    jv.add_argument("--setup", action="store_true", help="過去分をまとめて取る（初回。JRA-VAN のダイアログが出ることがあります）")
+    jv.add_argument("--since", help="--setup のときの開始日 YYYY-MM-DD（省略時は5年前）")
+    jv.add_argument("--spec", help="データ種別をカンマ区切りで（既定 RACE,DIFN,SLOP,WOOD）")
+    jv.add_argument("--import-file", help="書き出し済みのファイルを取り込み直す（通信しない）")
+    jv.set_defaults(func=cmd_jravan)
 
     rp = sub.add_parser("reparse", help="キャッシュ済みの結果ページを読み直す（通信しない）")
     rp.set_defaults(func=cmd_reparse)
