@@ -211,7 +211,7 @@ def main(argv=None) -> None:
 
     jv = sub.add_parser("jravan", help="JRA-VAN Data Lab.（JV-Link）からデータを取り込む")
     jv.add_argument("--setup", action="store_true", help="過去分をまとめて取る（初回。JRA-VAN のダイアログが出ることがあります）")
-    jv.add_argument("--since", help="--setup のときの開始日 YYYY-MM-DD（省略時は5年前）")
+    jv.add_argument("--since", help="開始日 YYYY-MM-DD（--setup 時の省略値は5年前、それ以外は今年の1月1日）")
     jv.add_argument("--spec", help="データ種別をカンマ区切りで（既定 RACE,DIFN,SLOP,WOOD）")
     jv.add_argument("--import-file", help="書き出し済みのファイルを取り込み直す（通信しない）")
     jv.set_defaults(func=cmd_jravan)

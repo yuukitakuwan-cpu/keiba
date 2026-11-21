@@ -76,11 +76,15 @@ def run(specs=DEFAULT_SPECS, setup: bool = False, since: str | None = None, cfg:
     result = {}
     for spec in specs:
         prev = last_timestamp(eng, spec)
-        if setup or prev is None:
-            start = dt.date.fromisoformat(since) if since else dt.date.today().replace(year=dt.date.today().year - 5)
-            # 分割セットアップ。初回だけ JRA-VAN の「取得元」ダイアログが出るので、
+        if setup:
+            # 分割セットアップ（前年以前の過去分）。初回だけ JRA-VAN の「取得元」ダイアログが出るので、
             # 画面のある自分のターミナルで実行し「スタートキットを持っていない」を選ぶ
+            start = dt.date.fromisoformat(since) if since else dt.date.today().replace(year=dt.date.today().year - 5)
             fromtime, option = start.strftime("%Y%m%d") + "000000", 4
+        elif since or prev is None:
+            # 通常データ（サーバーにあるのはおおむね今年の分）を指定日から
+            start = dt.date.fromisoformat(since) if since else dt.date.today().replace(month=1, day=1)
+            fromtime, option = start.strftime("%Y%m%d") + "000000", 1
         else:
             fromtime, option = prev, 1  # 前回の続きから（差分）
         out = raw / f"{spec}_{dt.datetime.now():%Y%m%d%H%M%S}.txt"
