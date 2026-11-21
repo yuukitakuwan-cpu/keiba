@@ -67,7 +67,8 @@ def dump(cfg, spec: str, fromtime: str, option: int, out: Path, progress=print) 
 
 
 def run(specs=DEFAULT_SPECS, setup: bool = False, since: str | None = None, cfg: dict | None = None,
-        progress=print) -> dict:
+        progress=print, until: str | None = None) -> dict:
+    """until を指定すると since〜until の範囲だけ取る（過去分の追加用。続きの位置は更新しない）。"""
     cfg = cfg or load_config()
     eng = db.get_engine(cfg)
     lay = layouts(cfg)
@@ -87,11 +88,14 @@ def run(specs=DEFAULT_SPECS, setup: bool = False, since: str | None = None, cfg:
             fromtime, option = start.strftime("%Y%m%d") + "000000", 1
         else:
             fromtime, option = prev, 1  # 前回の続きから（差分）
+        if until:
+            fromtime += "-" + dt.date.fromisoformat(until).strftime("%Y%m%d") + "000000"
         out = raw / f"{spec}_{dt.datetime.now():%Y%m%d%H%M%S}.txt"
         progress(f"[{spec}] 取得開始（{'セットアップ' if option == 4 else '差分'}、{fromtime} から）")
         last = dump(cfg, spec, fromtime, option, out, progress)
-        stats = Importer(eng, lay).run(iter_records(out)) if out.exists() else {}
-        if last:
+        since_combo = cfg.get("jravan", {}).get("combo_odds_since", "2019-01-01")
+        stats = Importer(eng, lay, combo_odds_since=since_combo).run(iter_records(out)) if out.exists() else {}
+        if last and not until:
             with eng.begin() as c:
                 db.mark_done(c, "jvlink", spec, message=last)
         progress(f"[{spec}] 取り込み完了: " + ", ".join(f"{k} {v}" for k, v in sorted(dict(stats).items())

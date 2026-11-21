@@ -144,7 +144,7 @@ def cmd_jravan(a) -> None:
         print(json.dumps(import_file(__import__("pathlib").Path(a.import_file), cfg), ensure_ascii=False))
         return
     specs = tuple(x.strip().upper() for x in a.spec.split(",")) if a.spec else DEFAULT_SPECS
-    res = run(specs, setup=a.setup, since=a.since, cfg=cfg)
+    res = run(specs, setup=a.setup, since=a.since, cfg=cfg, until=a.until)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
@@ -212,6 +212,7 @@ def main(argv=None) -> None:
     jv = sub.add_parser("jravan", help="JRA-VAN Data Lab.（JV-Link）からデータを取り込む")
     jv.add_argument("--setup", action="store_true", help="過去分をまとめて取る（初回。JRA-VAN のダイアログが出ることがあります）")
     jv.add_argument("--since", help="開始日 YYYY-MM-DD（--setup 時の省略値は5年前、それ以外は今年の1月1日）")
+    jv.add_argument("--until", help="終了日 YYYY-MM-DD（過去分を範囲で追加するとき。例 --setup --since 2000-01-01 --until 2021-01-01）")
     jv.add_argument("--spec", help="データ種別をカンマ区切りで（既定 RACE,DIFN,SLOP,WOOD）")
     jv.add_argument("--import-file", help="書き出し済みのファイルを取り込み直す（通信しない）")
     jv.set_defaults(func=cmd_jravan)

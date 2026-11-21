@@ -275,8 +275,10 @@ class Importer:
 
     WANTED = {"RA", "SE", "HR", "O1", "O2", "O3", "O5", "UM", "KS", "CH", "HC", "WC"}
 
-    def __init__(self, engine, layouts: dict, batch: int = 2000):
+    def __init__(self, engine, layouts: dict, batch: int = 2000, combo_odds_since: str = "2019-01-01"):
+        """combo_odds_since より前のレースは、馬連・ワイド・三連複のオッズを入れない（量が多すぎるため）。"""
         self.engine, self.layouts, self.batch = engine, layouts, batch
+        self.combo_since = combo_odds_since.replace("-", "")
         self.buf: dict[str, list] = defaultdict(list)
         self.stats: Counter = Counter()
 
@@ -305,7 +307,10 @@ class Importer:
         elif rec_id == "HR":
             b["payouts"].extend(payout_rows(r))
         elif rec_id in ODDS_TYPES:
-            b["odds"].extend(odds_rows(rec_id, r))
+            if rec_id != "O1" and r["開催年"] + r["開催月日"] < self.combo_since:
+                self.stats["old_" + rec_id] += 1
+            else:
+                b["odds"].extend(odds_rows(rec_id, r))
         elif rec_id == "UM":
             h, p = horse_master_rows(r)
             b["horses"].append(h)
