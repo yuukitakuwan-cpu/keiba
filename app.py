@@ -1,10 +1,19 @@
 """競馬予想・分析アプリの画面（Streamlit）。
 
 起動：  streamlit run app.py
+
+画面づくりの方針（人間工学）
+- よく使う順に並べる：今日の予想 → レース詳細 → 成績と目標 → データ分析 → データ・モデル
+- 判断を最初に、大きく：「買い候補 / 見送り」をレースごとの先頭に。色だけでなくアイコン＋文字で示す
+- 一度に見せる情報を絞る：要点だけ表に出し、根拠・細かい数字は折りたたみ（段階的な表示）
+- いまの状態がいつも見える：サイドバーにモデルの調子・データの期間・取得の進み具合
+- 時間のかかる操作は確認してから実行（誤操作の防止）
+- スマホでも押しやすい大きさ・読みやすい文字の大きさ
 """
 from __future__ import annotations
 
 import datetime as dt
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -20,18 +29,49 @@ from keiba.config import load_config, resolve_path
 from keiba.constants import VENUES
 from keiba.stats import DIMENSIONS, FILTER_COLUMNS, apply_filters, summarize
 
-st.set_page_config(page_title="競馬予想・分析", page_icon="🏇", layout="wide")
+st.set_page_config(page_title="競馬予想", page_icon="🏇", layout="wide",
+                   initial_sidebar_state="auto")
 
-# 検証済みの配色（カテゴリ1・2番目）
+# 配色：カテゴリ（青・オレンジ）と状態色（良い・注意・悪い）は役割を分けて使う
 BLUE, ORANGE = "#2a78d6", "#eb6834"
+GOOD, WARN, BAD = "#0ca30c", "#fab219", "#d03b3b"
+MUTED, GRID = "#898781", "#e1e0d9"
+TARGET_ROI = 1.20  # 目標の回収率
 
-# スマホでも読みやすく：余白を詰め、表の文字を少し小さく
 st.markdown("""
 <style>
-.block-container {padding-top: 1.2rem; padding-left: 1rem; padding-right: 1rem; max-width: 1200px;}
+html, body, [class*="css"] {font-size: 16px;}
+.block-container {padding-top: 1.5rem; padding-left: 1.2rem; padding-right: 1.2rem; max-width: 1280px;}
+/* ボタン・入力は指でも押しやすい高さに */
+.stButton button, .stDownloadButton button {min-height: 44px; font-weight: 600;}
+/* レースカード */
+.rc-head {display:flex; align-items:baseline; gap:.5rem; flex-wrap:wrap; margin-bottom:.15rem;}
+.rc-no {font-size:1.35rem; font-weight:700;}
+.rc-name {font-size:1.05rem; font-weight:600;}
+.rc-sub {color:var(--rc-muted, #6b6a66); font-size:.85rem; margin-bottom:.4rem;}
+.badge {display:inline-block; padding:.15rem .6rem; border-radius:999px; font-size:.85rem; font-weight:700;
+        line-height:1.5; white-space:nowrap;}
+.b-buy  {background:#0ca30c; color:#fff;}
+.b-skip {background:rgba(137,135,129,.18); color:inherit;}
+.b-warn {background:#fab219; color:#0b0b0b;}
+.b-bad  {background:#d03b3b; color:#fff;}
+.marks {font-size:.98rem; line-height:1.7;}
+.marks b {display:inline-block; width:1.3rem;}
+.kpi-note {font-size:.8rem; color:#6b6a66;}
+.kpis {display:grid; grid-template-columns:repeat(4, 1fr); gap:.6rem; margin:.4rem 0 .6rem;}
+.kpi {border:1px solid rgba(137,135,129,.25); border-radius:.6rem; padding:.5rem .8rem;}
+.kpi-l {font-size:.8rem; color:#6b6a66;}
+.kpi-v {font-size:1.5rem; font-weight:700; font-variant-numeric:tabular-nums;}
+.bets {margin:.2rem 0 .4rem; font-size:.95rem;}
+.bets > div {display:flex; align-items:baseline; gap:.3rem; padding:.3rem 0;
+             border-bottom:1px solid rgba(137,135,129,.2);}
+.bets .amt {margin-left:auto; font-weight:700; font-variant-numeric:tabular-nums;}
 @media (max-width: 640px) {
-  .block-container {padding-left: .5rem; padding-right: .5rem;}
-  h1 {font-size: 1.5rem;} h2 {font-size: 1.25rem;} h3 {font-size: 1.1rem;}
+  html, body, [class*="css"] {font-size: 15px;}
+  .block-container {padding-left: .6rem; padding-right: .6rem;}
+  .kpis {grid-template-columns:repeat(2, 1fr);}
+  .kpi-v {font-size:1.25rem;}
+  h1 {font-size: 1.45rem;} h2 {font-size: 1.2rem;} h3 {font-size: 1.05rem;}
 }
 </style>
 """, unsafe_allow_html=True)
@@ -39,7 +79,9 @@ st.markdown("""
 CFG = load_config()
 ENGINE = db.get_engine(CFG)
 ROOT = Path(__file__).resolve().parent
+REPORT_DIR = resolve_path(CFG, CFG["weekly"]["report_dir"])
 PCT = st.column_config.NumberColumn(format="%.1f%%")
+YEN = st.column_config.NumberColumn(format="%d 円")
 
 
 def pct_cols(df: pd.DataFrame, cols) -> pd.DataFrame:
@@ -48,6 +90,38 @@ def pct_cols(df: pd.DataFrame, cols) -> pd.DataFrame:
         if c in df:
             df[c] = df[c] * 100
     return df
+
+
+def badge(text: str, kind: str) -> str:
+    return f'<span class="badge b-{kind}">{text}</span>'
+
+
+def decision_badge(decision: str | None) -> str:
+    if decision == "購入候補あり":
+        return badge("✓ 買い候補", "buy")
+    if decision == "見送り推奨":
+        return badge("− 見送り", "skip")
+    return badge("? 判断なし", "warn")
+
+
+def upset_badge(score) -> str:
+    if score is None:
+        return ""
+    s = int(score)
+    if s >= 70:
+        return badge(f"荒れ度 {s} ▲高", "bad")
+    if s >= 50:
+        return badge(f"荒れ度 {s} やや高", "warn")
+    return badge(f"荒れ度 {s}", "skip")
+
+
+def chart_layout(fig, height=340, title=None):
+    fig.update_layout(height=height, margin=dict(l=10, r=10, t=40 if title else 10, b=10), title=title,
+                      plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                      hoverlabel=dict(font_size=14), font=dict(size=13))
+    fig.update_xaxes(showgrid=False, linecolor=GRID, title=None)
+    fig.update_yaxes(gridcolor=GRID, zeroline=False)
+    return fig
 
 
 @st.cache_data(ttl=600, show_spinner="データを読み込んでいます…")
@@ -62,11 +136,8 @@ def predictor():
     return Predictor(CFG)
 
 
-st.title("🏇 競馬予想・分析")
-tab_data, tab_stats, tab_pred, tab_bt = st.tabs(["データ更新", "統計分析", "レース予想", "バックテスト"])
-
-# ======================================================================= データ更新
-with tab_data:
+@st.cache_data(ttl=60)
+def db_status() -> dict:
     c = db.read_sql(ENGINE, """
         SELECT (SELECT COUNT(*) FROM races) AS races, (SELECT COUNT(*) FROM entries) AS entries,
                (SELECT COUNT(*) FROM horses) AS horses,
@@ -74,14 +145,415 @@ with tab_data:
                (SELECT MIN(date) FROM races) AS first, (SELECT MAX(date) FROM races) AS last,
                (SELECT COUNT(DISTINCT race_id) FROM odds WHERE status='result') AS odds_races
     """).iloc[0]
-    m1, m2, m3 = st.columns(3)
-    m1.metric("レース数", f"{int(c['races']):,}")
-    m2.metric("出走データ", f"{int(c['entries']):,}")
-    m3.metric("馬（詳細取得済み）", f"{int(c['horses_detail']):,} / {int(c['horses']):,}")
-    st.caption(f"期間：{c['first'] or '-'} 〜 {c['last'] or '-'}　／　確定オッズのあるレース：{int(c['odds_races']):,}")
+    return {k: c[k] for k in c.index}
 
-    st.subheader("過去データの取得")
-    st.caption("取得はバックグラウンドで動きます（間隔3秒以上・1本ずつ）。止めても次回は続きから再開します。")
+
+def model_meta() -> dict | None:
+    from keiba.model import load_current
+    try:
+        cur = load_current(CFG)
+    except Exception:  # noqa: BLE001
+        return None
+    return cur.meta if cur else None
+
+
+def prediction_files() -> dict[str, Path]:
+    if not REPORT_DIR.exists():
+        return {}
+    return {p.stem.replace("predictions_", ""): p for p in sorted(REPORT_DIR.glob("predictions_*.json"))}
+
+
+# ======================================================================= サイドバー（状態表示）
+with st.sidebar:
+    st.markdown("## 🏇 競馬予想")
+    budget = st.number_input("1レースの予算（円）", 1000, 1_000_000, 10000, step=1000,
+                             help="買い目の金額は 1/4 ケリーで配分します。1レースで使うのは最大で予算の半分です。")
+
+    st.markdown("#### モデルの調子")
+    meta = model_meta()
+    if meta is None:
+        st.markdown(badge("! モデルなし", "warn"), unsafe_allow_html=True)
+        st.caption("『データ・モデル』で学習してください。")
+    else:
+        m = meta.get("metrics", {})
+        ll, mk, a = m.get("logloss_win"), m.get("logloss_win_market"), meta.get("market_alpha")
+        if ll is not None and mk is not None and ll < mk:
+            st.markdown(badge("✓ 市場より良い", "buy"), unsafe_allow_html=True)
+        elif a:
+            st.markdown(badge("△ 市場と合成で有効", "warn"), unsafe_allow_html=True)
+        else:
+            st.markdown(badge("✕ 市場に負けている", "bad"), unsafe_allow_html=True)
+            st.caption("今はオッズ以上の情報を持てていないため、買い候補はほとんど出ません。データが増えたら学習し直してください。")
+        st.caption(f"版 {meta['version']}｜データ 〜{meta.get('data_until')}｜合成比率 α={a}")
+        if m.get("top1_win_hit") is not None:
+            st.caption(f"検証：◎の勝率 {m['top1_win_hit']:.0%}（1番人気 {m.get('fav_win_hit') or 0:.0%}）")
+
+    st.markdown("#### データ")
+    s = db_status()
+    st.caption(f"{int(s['races']):,} レース（{s['first'] or '-'} 〜 {s['last'] or '-'}）")
+    hd, h = int(s["horses_detail"]), int(s["horses"])
+    st.progress(hd / h if h else 0.0, text=f"馬の詳細 {hd:,} / {h:,}")
+    st.caption(f"確定オッズのあるレース {int(s['odds_races']):,}")
+    if st.button("表示を更新", use_container_width=True):
+        db_status.clear()
+        st.rerun()
+
+tab_today, tab_race, tab_goal, tab_stats, tab_data = st.tabs(
+    ["📋 今日の予想", "🔍 レース詳細", "🎯 成績と目標", "📊 データ分析", "⚙️ データ・モデル"])
+
+# ======================================================================= 今日の予想
+with tab_today:
+    files = prediction_files()
+    today = dt.date.today()
+    dates = sorted(files, reverse=True)
+    default = next((d for d in sorted(files) if d >= str(today)), dates[0] if dates else None)
+    c1, c2 = st.columns([2, 3])
+    if dates:
+        sel = c1.selectbox("開催日", dates, index=dates.index(default),
+                           format_func=lambda d: f"{d}（{'月火水木金土日'[dt.date.fromisoformat(d).weekday()]}）")
+    else:
+        sel = None
+    with c2.popover("別の日を予想する", use_container_width=True):
+        nd = st.date_input("開催日", today, key="new_pred_date")
+        st.caption("出馬表・オッズを取得して全レースを予想します。データ取得と同時だと数十分かかります。")
+        if st.button("予想を開始", type="primary"):
+            log = resolve_path(CFG, "data/logs/app_predict.log")
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with open(log, "a", encoding="utf-8") as f:
+                subprocess.Popen([sys.executable, "-m", "keiba", "auto-predict", "--date", str(nd),
+                                  "--budget", str(int(budget))], cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
+            st.success("開始しました。終わったら『表示を更新』してください。")
+
+    if meta is not None and not meta.get("market_alpha"):
+        st.warning("モデルはまだ市場（オッズ）に勝てていません。買い候補が出ても参考程度にしてください。", icon="⚠️")
+    if sel is None:
+        st.info("まだ予想がありません。右上の『別の日を予想する』から作るか、土日の朝の自動予想を待ってください。")
+    else:
+        data = json.loads(files[sel].read_text(encoding="utf-8"))
+        races = data["races"]
+        buys = [r for r in races if r["decision"] == "購入候補あり"]
+        evs = [r["avg_ev"] for r in buys if r.get("avg_ev")]
+        kpis = [("予想したレース", f"{len(races)}"), ("買い候補", f"{len(buys)} レース"),
+                ("合計購入額", f"{sum(r['total'] or 0 for r in buys):,} 円"),
+                ("平均期待値", f"{np.mean(evs):.2f}" if evs else "—")]
+        st.markdown('<div class="kpis">' + "".join(
+            f'<div class="kpi"><div class="kpi-l">{k}</div><div class="kpi-v">{v}</div></div>' for k, v in kpis)
+            + "</div>", unsafe_allow_html=True)
+        st.caption(f"予想した時刻 {data.get('created_at', '-')}｜モデル {data.get('model')}｜"
+                   "オッズは締切までに変わります。買う前に『レース詳細』で予想し直してください。")
+
+        f1, f2 = st.columns([2, 3])
+        show = f1.segmented_control("表示", ["買い候補だけ", "すべて"], default="すべて" if not buys else "買い候補だけ",
+                                    key="today_filter") or "すべて"
+        venues = sorted({r["race"].get("venue") for r in races if r["race"].get("venue")})
+        vsel = f2.pills("競馬場", venues, selection_mode="multi", default=venues, key="today_venues") or venues
+        shown = [r for r in races if r["race"].get("venue") in vsel and (show == "すべて" or r in buys)]
+        if not shown:
+            if show == "買い候補だけ":
+                st.success("この日は買い候補がありません。期待値が基準に届かないレースを見送るのも大切な戦略です。")
+            else:
+                st.info("該当するレースがありません。")
+        shown.sort(key=lambda r: (r["race"].get("start_time") or "99:99", r["race"].get("venue") or ""))
+
+        cols = st.columns(3)
+        for i, r in enumerate(shown):
+            race = r["race"]
+            with cols[i % 3].container(border=True):
+                st.markdown(
+                    f'<div class="rc-head"><span class="rc-no">{race.get("venue", "")}{race.get("race_no", "")}R</span>'
+                    f'<span>{race.get("start_time") or ""}</span>{decision_badge(r["decision"])}'
+                    f'{upset_badge(r["upset"].get("スコア"))}</div>'
+                    f'<div class="rc-name">{race.get("race_name") or ""}</div>'
+                    f'<div class="rc-sub">{race.get("surface") or ""}{race.get("distance") or ""}m・'
+                    f'{race.get("field_size") or "?"}頭・{race.get("class_code") or ""}'
+                    f'・{r["pace"].get("ペース") or ""}ペース予想</div>', unsafe_allow_html=True)
+                marks = [h for h in r["horses"] if h.get("印") in ("◎", "○", "▲")]
+                lines = []
+                for h in marks:
+                    odds = f'{h["単勝オッズ"]:.1f}倍' if h.get("単勝オッズ") else "オッズなし"
+                    lines.append(f'<b>{h["印"]}</b>{int(h["馬番"])} {h.get("馬名") or ""}'
+                                 f'　<span class="kpi-note">勝率{(h.get("推定勝率") or 0):.0%}・{odds}</span>')
+                st.markdown(f'<div class="marks">{"<br>".join(lines)}</div>', unsafe_allow_html=True)
+                if r["decision"] == "購入候補あり":
+                    st.markdown(f"**{r['n_bets']}点・{r['total']:,}円**（期待値 {r['avg_ev']}）")
+                    st.markdown('<div class="bets">' + "".join(
+                        f'<div><b>{b["券種"]}</b> {b["買い目"]}<span class="kpi-note">　{b["オッズ"]:.1f}倍・'
+                        f'期待値 {b["期待値"]:.2f}</span><span class="amt">{int(b["金額"]):,}円</span></div>'
+                        for b in r["bets"]) + "</div>", unsafe_allow_html=True)
+                elif r.get("reason"):
+                    st.caption(r["reason"])
+                with st.expander("各馬・根拠"):
+                    hs = pd.DataFrame(r["horses"])
+                    keep = [c for c in ("印", "馬番", "馬名", "騎手", "推定勝率", "単勝オッズ", "人気") if c in hs]
+                    st.dataframe(hs[keep], hide_index=True, use_container_width=True, column_config={
+                        "推定勝率": st.column_config.ProgressColumn(format="%.2f", min_value=0, max_value=max(
+                            0.3, float(hs["推定勝率"].max() if "推定勝率" in hs else 0.3))),
+                        "単勝オッズ": st.column_config.NumberColumn(format="%.1f")})
+                    for n, ctext in list(r.get("comments", {}).items())[:5]:
+                        st.caption(f"{n}番：{ctext}")
+                    for h in r["upset"].get("穴馬候補", []):
+                        st.caption(f"穴馬候補 {h.get('馬番')} {h.get('馬名')}（{h.get('人気')}番人気）：{h.get('理由')}")
+                    for n in r.get("notes", []):
+                        st.caption(f"⚠ {n}")
+
+# ======================================================================= レース詳細
+with tab_race:
+    st.caption("締切前に最新のオッズで予想し直すときに使います。")
+    c1, c2, c3, c4 = st.columns([2, 2, 1, 1])
+    today = dt.date.today()
+    nxt = today if today.weekday() >= 5 else today + dt.timedelta(days=5 - today.weekday())
+    pdate = c1.date_input("日付", nxt, key="p_date")
+    venue = c2.selectbox("競馬場", list(VENUES.values()), index=4)
+    rno = c3.number_input("R", 1, 12, 11)
+    c4.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+    if c4.button("予想する", type="primary", use_container_width=True):
+        try:
+            pr = predictor()
+            with st.spinner("出馬表・オッズを取得して予想しています…（初めての馬は血統の取得に時間がかかります）"):
+                st.session_state["pred"] = pr.predict_race(str(pdate), venue, int(rno), budget=budget)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"予想できませんでした：{e}")
+    p = st.session_state.get("pred")
+    if p is not None:
+        r, u, s_ = p.race, p.upset, p.bet_summary
+        with st.container(border=True):
+            st.markdown(
+                f'<div class="rc-head"><span class="rc-no">{r["venue"]}{r["race_no"]}R</span>'
+                f'<span class="rc-name">{r["race_name"]}</span>{decision_badge(s_["判断"])}'
+                f'{upset_badge(u["スコア"])}</div>'
+                f'<div class="rc-sub">{r["date"]}｜{r["surface"]}{r["distance"]}m {r.get("direction") or ""}'
+                f'{r.get("inout") or ""}｜{r.get("class_code") or ""}｜{r.get("field_size")}頭｜'
+                f'馬場 {r.get("track_condition") or "未発表"}｜オッズ：{p.odds_status}</div>', unsafe_allow_html=True)
+            if s_["判断"] == "購入候補あり":
+                st.markdown(f"### {s_['点数']}点・合計 {s_['合計金額']:,} 円（平均期待値 {s_['平均期待値']}）")
+                st.dataframe(pct_cols(p.bets, ["推定確率"]).drop(columns=["ケリー"]), hide_index=True,
+                             use_container_width=True, column_config={
+                                 "推定確率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f"),
+                                 "期待値": st.column_config.NumberColumn(format="%.2f"), "金額": YEN})
+            else:
+                st.markdown(f"**見送り推奨**：{s_['理由']}")
+            for n in p.notes:
+                st.warning(n, icon="⚠️")
+
+        st.markdown("#### 各馬の評価")
+        tb = p.table.copy()
+        st.dataframe(tb.drop(columns=["推定複勝率", "買い目用勝率"], errors="ignore"), hide_index=True,
+                     use_container_width=True, column_config={
+                         "推定勝率": st.column_config.ProgressColumn(
+                             format="%.2f", min_value=0, max_value=max(0.3, float(tb["推定勝率"].max()))),
+                         "単勝オッズ": st.column_config.NumberColumn(format="%.1f"),
+                         "期待値(単)": st.column_config.NumberColumn(format="%.2f",
+                                                                  help="1.0 を超えると理論上プラス"),
+                         "根拠": st.column_config.TextColumn(width="large")})
+        st.caption("推定勝率はモデルの予想（バーの長さ）。期待値は、モデルと単勝オッズを合成した勝率×オッズ。")
+
+        pc = p.pace
+        with st.expander(f"展開予想：{pc['ペース']}ペース", expanded=False):
+            st.write(pc["コメント"])
+            st.write(f"逃げ候補：{', '.join(pc['逃げ候補']) or 'なし'}　／　先行候補：{', '.join(pc['先行候補']) or 'なし'}")
+            st.table(pd.DataFrame([(k, "、".join(v)) for k, v in pc["隊列"].items() if v], columns=["位置", "馬"]))
+            st.write(f"このコースで有利：脚質 **{pc['有利な脚質'] or 'データ不足'}** ／ 枠 **{pc['有利な枠'] or 'データ不足'}**"
+                     f"（過去 {pc['コース過去レース数']} レース）")
+            for name, tbl in pc["コース成績"].items():
+                st.markdown(f"**{name}**")
+                st.dataframe(pct_cols(tbl, ["勝率", "複勝率", "単勝回収率", "複勝回収率"]), use_container_width=True,
+                             column_config={c: PCT for c in ("勝率", "複勝率", "単勝回収率", "複勝回収率")})
+        with st.expander(f"荒れ度：{u['スコア']} / 100（{u['判定']}）"):
+            st.progress(min(1.0, u["スコア"] / 100))
+            st.dataframe(u["根拠"], hide_index=True, use_container_width=True)
+            for h in u["穴馬候補"]:
+                st.write(f"- 穴馬候補 {h['馬番']} {h['馬名']}（{h['人気']}番人気）：{h['理由']}")
+        st.caption("期待値＝推定確率×オッズ。複勝・ワイドは下限オッズで計算。組み合わせの確率は推定勝率から Harville 法で計算。")
+
+# ======================================================================= 成績と目標
+with tab_goal:
+    from keiba.backtest import DEFAULT_STRATEGIES, Strategy, compare, equity_curve, load_market, run_backtest
+    wf_path = resolve_path(CFG, "data/backtest/walk_forward_predictions.csv")
+    st.caption(f"目標：回収率 {TARGET_ROI:.0%}。一日ごとの回収率は大きくぶれるので、月単位の平均と"
+               "95%信頼区間（ぶれ幅）で判断します。買う判断には確定オッズを使うため、実際より良く見える可能性があります。")
+    if not wf_path.exists():
+        st.info("まだバックテストの予測がありません。下の『予測を作り直す』で作ってください。")
+    else:
+        pred = pd.read_csv(wf_path, dtype={"race_id": str, "horse_id": str})
+        ent = db.read_sql(ENGINE, "SELECT e.race_id, e.horse_no, r.date, e.odds_win, e.popularity FROM entries e "
+                                  "JOIN races r ON r.race_id=e.race_id")
+        ent["date"] = pd.to_datetime(ent["date"])
+        names = [s.name for s in DEFAULT_STRATEGIES]
+        g1, g2 = st.columns([3, 2])
+        main = g1.selectbox("評価する買い方", names, index=len(names) - 1)
+        from keiba.model import load_current
+        _cur = load_current(CFG)
+        _a = CFG["betting"].get("market_alpha")
+        if not isinstance(_a, (int, float)):
+            _a = _cur.meta.get("market_alpha", 0.5) if _cur else 0.5
+        alpha = g2.slider("合成比率 α（1=モデルだけ）", 0.0, 1.0, float(_a), 0.05,
+                          help="期待値の判断に使う勝率 ∝ モデル^α × 市場^(1-α)。初期値は学習時に検証データで決めた値。")
+        with st.expander("自分の買い方を追加して比べる"):
+            a1, a2, a3 = st.columns(3)
+            btype = a1.selectbox("券種", ["単勝", "複勝", "馬連", "ワイド", "三連複"])
+            mev = a2.number_input("期待値の下限", 0.5, 5.0, 1.2, 0.05)
+            mpr = a3.number_input("推定確率の下限", 0.0, 0.9, 0.02, 0.01)
+            chosen = st.multiselect("比べる買い方", names, default=names[:2])
+        custom = Strategy(f"自分：{btype} 期待値{mev}以上 確率{mpr:.0%}以上", "ev", (btype,), mev, mpr)
+        strategies = [s for s in DEFAULT_STRATEGIES if s.name in set(chosen) | {main}] + [custom]
+        odds, pays = load_market(ENGINE, list(pred["race_id"].unique()))
+        res = run_backtest(pred, ent, odds, pays, strategies, alpha=alpha)
+        bets = res[main]
+
+        if bets.empty:
+            st.warning(f"『{main}』は、この期間に買い目が1つもありませんでした。"
+                       "モデルが市場に勝てていない（α≈0）か、オッズデータが足りない可能性があります。")
+        else:
+            day = bets.groupby("date")[["金額", "払戻"]].sum()
+            day["回収率"] = day["払戻"] / day["金額"]
+            by_race = bets.groupby("race_id")[["金額", "払戻"]].sum().to_numpy()
+            rng = np.random.default_rng(0)
+            idx = rng.integers(0, len(by_race), size=(1000, len(by_race)))
+            boot = by_race[idx, 1].sum(1) / by_race[idx, 0].sum(1)
+            lo, hi = np.percentile(boot, [2.5, 97.5])
+            roi = bets["払戻"].sum() / bets["金額"].sum()
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("期間の回収率", f"{roi:.0%}", f"目標まで {roi - TARGET_ROI:+.0%}", delta_color="normal")
+            k2.metric("95%信頼区間", f"{lo:.0%} 〜 {hi:.0%}",
+                      help="レースを入れ替えて1000回計算したときの範囲。下限が100%を超えれば、勝てている可能性が高い。")
+            k3.metric(f"{TARGET_ROI:.0%} を超えた日", f"{(day['回収率'] >= TARGET_ROI).mean():.0%}",
+                      help=f"{int((day['回収率'] >= TARGET_ROI).sum())} / {len(day)} 日")
+            k4.metric("収支", f"{int(bets['払戻'].sum() - bets['金額'].sum()):,} 円")
+            if lo > 1.0:
+                st.success("✓ 信頼区間の下限が100%を超えています。", icon="✅")
+            elif hi < 1.0:
+                st.error("✕ 信頼区間の上限も100%未満です。この買い方では負けが続く見込みです。", icon="⛔")
+            else:
+                st.info("− まだデータが少なく、勝てているかどうか判断できません。", icon="ℹ️")
+
+            d = day.reset_index()
+            d["date"] = pd.to_datetime(d["date"]).dt.strftime("%m/%d")
+            d["状態"] = np.where(d["回収率"] >= 1, "100%以上", "100%未満")
+            fig = px.bar(d, x="date", y="回収率", color="状態",
+                         color_discrete_map={"100%以上": BLUE, "100%未満": ORANGE},
+                         hover_data={"金額": ":,", "払戻": ":,.0f", "回収率": ":.0%", "状態": False})
+            fig.update_traces(marker_line_width=0)
+            fig.add_hline(y=1.0, line_color=MUTED, line_width=1, annotation_text="100%",
+                          annotation_position="top left")
+            fig.add_hline(y=TARGET_ROI, line_color=GOOD, line_dash="dash", line_width=2,
+                          annotation_text=f"目標 {TARGET_ROI:.0%}", annotation_position="top left")
+            fig.update_layout(yaxis_tickformat=".0%", bargap=0.3, xaxis_type="category",
+                              legend=dict(orientation="h", y=-0.15, title=None))
+            st.plotly_chart(chart_layout(fig, 340, "日ごとの回収率"), use_container_width=True)
+
+            mo = bets.assign(月=pd.to_datetime(bets["date"]).dt.strftime("%Y-%m")).groupby("月")[["金額", "払戻"]].sum()
+            mo["回収率"] = mo["払戻"] / mo["金額"]
+            fig = go.Figure(go.Scatter(x=mo.index, y=mo["回収率"], mode="lines+markers",
+                                       line=dict(color=BLUE, width=2), marker=dict(size=9),
+                                       hovertemplate="%{x}<br>回収率 %{y:.0%}<extra></extra>"))
+            fig.add_hline(y=1.0, line_color=MUTED, line_width=1)
+            fig.add_hline(y=TARGET_ROI, line_color=GOOD, line_dash="dash", line_width=2,
+                          annotation_text=f"目標 {TARGET_ROI:.0%}", annotation_position="top left")
+            fig.update_layout(yaxis_tickformat=".0%", showlegend=False, xaxis_type="category")
+            st.plotly_chart(chart_layout(fig, 280, "月ごとの回収率"), use_container_width=True)
+
+        st.markdown("#### 買い方の比較")
+        cmp_ = compare(res)
+        st.dataframe(pct_cols(cmp_, ["回収率", "的中率(点)", "的中率(レース)"]), hide_index=True,
+                     use_container_width=True,
+                     column_config={c: PCT for c in ("回収率", "的中率(点)", "的中率(レース)")} |
+                     {c: YEN for c in ("投資額", "払戻額", "収支", "最大ドローダウン")})
+        curves = pd.concat([equity_curve(v).assign(買い方=k) for k, v in res.items() if len(v)], ignore_index=True)
+        if len(curves):
+            fig = px.line(curves, x="date", y="累積収支", color="買い方",
+                          color_discrete_sequence=[BLUE, ORANGE, "#1baf7a", "#eda100", "#e87ba4", "#008300",
+                                                   "#6250d6", "#e34948"])
+            fig.update_traces(line_width=2)
+            fig.add_hline(y=0, line_color=MUTED, line_width=1)
+            fig.update_layout(hovermode="x unified", legend=dict(orientation="h", y=-0.2, title=None),
+                              yaxis_title="累積収支（円）")
+            st.plotly_chart(chart_layout(fig, 400, "収支の推移"), use_container_width=True)
+        if any(len(v) for v in res.values()) and odds.empty:
+            st.warning("確定オッズ（複勝・馬連・ワイド・三連複）が無いため、それらの券種は計算できません。")
+
+    with st.expander("バックテストの予測を作り直す（データ量によって数分〜数十分）"):
+        bc1, bc2 = st.columns(2)
+        bt_from = bc1.date_input("開始日", dt.date.today() - dt.timedelta(days=180), key="bt_from")
+        step = bc2.selectbox("学習し直す間隔（月）", [1, 2, 3, 6], index=0)
+        if st.button("作り直す"):
+            from keiba.model import load_training_frame, walk_forward
+            with st.spinner("walk-forward で予測しています…"):
+                feat = load_training_frame(ENGINE, CFG)
+                pred = walk_forward(feat, CFG, str(bt_from), step_months=step)
+                wf_path.parent.mkdir(parents=True, exist_ok=True)
+                pred.to_csv(wf_path, index=False)
+            st.rerun()
+
+    st.markdown("#### 週次レポート")
+    reps = sorted(REPORT_DIR.glob("weekly_*.md"), reverse=True) if REPORT_DIR.exists() else []
+    if reps:
+        f = st.selectbox("レポート", reps, format_func=lambda p: p.stem.replace("weekly_", ""))
+        st.markdown(Path(f).read_text(encoding="utf-8"))
+    else:
+        st.caption("まだありません（日曜の夜の週次処理で作られます）。")
+
+# ======================================================================= データ分析
+with tab_stats:
+    df = base_data()
+    if df.empty:
+        st.info("データがありません。『データ・モデル』で取得してください。")
+    else:
+        c1, c2 = st.columns([2, 3])
+        dim = c1.selectbox("切り口", list(DIMENSIONS), index=list(DIMENSIONS).index("脚質"))
+        metric = c2.segmented_control("グラフ", ["複勝率", "勝率", "単勝回収率", "複勝回収率"], default="複勝率") or "複勝率"
+        with st.expander("絞り込み（例：東京 × ダート × 1600 × 重 × 差し）"):
+            fc = st.columns(3)
+            filters = {}
+            for i, (label, col) in enumerate(FILTER_COLUMNS.items()):
+                vals = sorted(df[col].dropna().unique().tolist(), key=lambda x: (str(type(x)), x))
+                if len(vals) > 300:
+                    vals = df[col].value_counts().head(300).index.tolist()
+                sel_ = fc[i % 3].multiselect(label, vals, key=f"f_{col}")
+                if sel_:
+                    filters[col] = sel_
+            dc = st.columns(2)
+            dfrom = dc[0].date_input("期間（から）", df["date"].min().date(), key="s_from")
+            dto = dc[1].date_input("期間（まで）", df["date"].max().date(), key="s_to")
+            filters["date_from"], filters["date_to"] = str(dfrom), str(dto)
+            min_runs = st.slider("表示する最小出走数", 1, 200, 10 if len(DIMENSIONS[dim]) > 1 or dim in (
+                "父", "母父", "騎手", "調教師", "生産者") else 1)
+        d = apply_filters(df, filters)
+        t = summarize(d, DIMENSIONS[dim], CFG["stats"]["min_runs_warning"], min_runs=min_runs)
+        st.caption(f"対象：{d['race_id'].nunique():,} レース / {len(d):,} 頭。出走数 "
+                   f"{CFG['stats']['min_runs_warning']} 未満は「参考値」。回収率は100円ずつ買った場合。")
+        if t.empty:
+            st.warning("該当するデータがありません。")
+        else:
+            key = DIMENSIONS[dim]
+            t["項目"] = t[key].astype(str).agg(" × ".join, axis=1)
+            top = t.head(25)
+            fig = px.bar(top, x="項目", y=metric, color_discrete_sequence=[BLUE],
+                         hover_data={"出走数": True, metric: ":.1%"})
+            fig.update_traces(marker_line_width=0)
+            if "回収率" in metric:
+                fig.add_hline(y=1.0, line_color=MUTED, line_width=1, annotation_text="100%")
+            fig.update_layout(yaxis_tickformat=".0%", bargap=0.3)
+            st.plotly_chart(chart_layout(fig, 360, f"{dim}別の{metric}（出走数の多い順 上位25）"),
+                            use_container_width=True)
+            show_ = pct_cols(t, ["勝率", "連対率", "複勝率", "単勝回収率", "複勝回収率"])
+            st.dataframe(show_[["項目", "出走数", "1着", "2着", "3着", "勝率", "連対率", "複勝率", "勝率95%CI",
+                                "複勝率95%CI", "単勝回収率", "複勝回収率", "注意"]], hide_index=True,
+                         use_container_width=True,
+                         column_config={c: PCT for c in ("勝率", "連対率", "複勝率", "単勝回収率", "複勝回収率")})
+            st.download_button("CSVで保存", t.to_csv(index=False).encode("utf-8-sig"), "stats.csv")
+
+# ======================================================================= データ・モデル
+with tab_data:
+    s = db_status()
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("レース数", f"{int(s['races']):,}")
+    m2.metric("出走データ", f"{int(s['entries']):,}")
+    m3.metric("馬の詳細", f"{int(s['horses_detail']):,} / {int(s['horses']):,}")
+    m4.metric("確定オッズ", f"{int(s['odds_races']):,} レース")
+    st.caption(f"期間：{s['first'] or '-'} 〜 {s['last'] or '-'}")
+
+    st.markdown("#### 過去データの取得")
+    st.caption("バックグラウンドで動きます（間隔3秒以上・1本ずつ）。止めても次回は続きから再開します。")
     col1, col2 = st.columns(2)
     d_from = col1.date_input("開始日", dt.date.today() - dt.timedelta(days=30))
     d_to = col2.date_input("終了日", dt.date.today())
@@ -103,238 +575,30 @@ with tab_data:
     with st.expander("進み具合（ログの最後）"):
         if log_path.exists():
             st.code("".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines(True)[-15:]))
-        st.button("更新")
+        st.button("更新", key="log_refresh")
 
-    st.subheader("モデル")
+    st.markdown("#### モデル")
     runs = db.read_sql(ENGINE, "SELECT version, created_at, train_until, valid_from, adopted, note, metrics "
                                "FROM model_runs ORDER BY created_at DESC LIMIT 10")
     if len(runs):
-        import json
         mt = pd.json_normalize(runs["metrics"].map(json.loads))
-        show = pd.concat([runs[["version", "adopted", "train_until", "note"]], mt[[
-            c for c in ("races", "top1_win_hit", "top1_top3_hit", "logloss_top3", "auc_top3") if c in mt]]], axis=1)
-        show.columns = [{"version": "版", "adopted": "採用", "train_until": "データ最終日", "note": "メモ",
-                         "races": "検証レース", "top1_win_hit": "◎勝率", "top1_top3_hit": "◎複勝率",
-                         "logloss_top3": "logloss(複勝)", "auc_top3": "AUC(複勝)"}.get(x, x) for x in show.columns]
-        st.dataframe(show, hide_index=True, use_container_width=True)
+        show_ = pd.concat([runs[["version", "adopted", "train_until", "note"]], mt[[
+            c for c in ("races", "top1_win_hit", "fav_win_hit", "logloss_win", "logloss_win_market", "market_alpha")
+            if c in mt]]], axis=1)
+        show_.columns = [{"version": "版", "adopted": "採用", "train_until": "データ最終日", "note": "メモ",
+                          "races": "検証レース", "top1_win_hit": "◎勝率", "fav_win_hit": "1番人気勝率",
+                          "logloss_win": "logloss(モデル)", "logloss_win_market": "logloss(市場)",
+                          "market_alpha": "α"}.get(x, x) for x in show_.columns]
+        st.dataframe(show_, hide_index=True, use_container_width=True)
+        st.caption("logloss は小さいほど良い。モデルが市場より小さくなれば、オッズ以上の情報を持てている。")
     else:
         st.info("まだ学習したモデルがありません。")
-    if st.button("今のデータで学習し直す（数分かかります）"):
-        from keiba.model import adopt, train
-        with st.spinner("学習中…"):
-            b, m = train(ENGINE, CFG)
-            adopt(b, CFG, ENGINE, note="画面から学習")
-            predictor.clear()
-        st.success(f"モデル {b.version} を採用しました。")
-        st.dataframe(b.importance().head(20), hide_index=True)
-
-    st.subheader("週次レポート・自動予想")
-    rdir = resolve_path(CFG, CFG["weekly"]["report_dir"])
-    files = sorted(rdir.glob("*"), reverse=True) if rdir.exists() else []
-    if files:
-        f = st.selectbox("ファイル", files, format_func=lambda p: p.name)
-        st.code(Path(f).read_text(encoding="utf-8"), language="markdown")
-    else:
-        st.caption("まだありません（土日の朝の自動予想・日曜夜の週次処理で作られます）。")
-
-# ======================================================================= 統計分析
-with tab_stats:
-    df = base_data()
-    if df.empty:
-        st.info("データがありません。『データ更新』で取得してください。")
-    else:
-        dim = st.selectbox("切り口", list(DIMENSIONS), index=list(DIMENSIONS).index("脚質"))
-        with st.expander("絞り込み（組み合わせ可：例 東京 × ダート × 1600 × 重 × 差し）", expanded=False):
-            fc = st.columns(3)
-            filters = {}
-            for i, (label, col) in enumerate(FILTER_COLUMNS.items()):
-                vals = sorted(df[col].dropna().unique().tolist(), key=lambda x: (str(type(x)), x))
-                if len(vals) > 300:
-                    vals = df[col].value_counts().head(300).index.tolist()
-                sel = fc[i % 3].multiselect(label, vals, key=f"f_{col}")
-                if sel:
-                    filters[col] = sel
-            dc = st.columns(2)
-            dfrom = dc[0].date_input("期間（から）", df["date"].min().date(), key="s_from")
-            dto = dc[1].date_input("期間（まで）", df["date"].max().date(), key="s_to")
-            filters["date_from"], filters["date_to"] = str(dfrom), str(dto)
-        min_runs = st.slider("表示する最小出走数", 1, 200, 10 if len(DIMENSIONS[dim]) > 1 or dim in (
-            "父", "母父", "騎手", "調教師", "生産者") else 1)
-        d = apply_filters(df, filters)
-        t = summarize(d, DIMENSIONS[dim], CFG["stats"]["min_runs_warning"], min_runs=min_runs)
-        st.caption(f"対象：{d['race_id'].nunique():,} レース / {len(d):,} 頭。"
-                   f"出走数 {CFG['stats']['min_runs_warning']} 未満は「参考値」。95%CI は Wilson 法。"
-                   "回収率は100円ずつ買った場合。")
-        if t.empty:
-            st.warning("該当するデータがありません。")
-        else:
-            key = DIMENSIONS[dim]
-            t["項目"] = t[key].astype(str).agg(" × ".join, axis=1)
-            show = pct_cols(t, ["勝率", "連対率", "複勝率", "単勝回収率", "複勝回収率"])
-            st.dataframe(show[["項目", "出走数", "1着", "2着", "3着", "勝率", "連対率", "複勝率", "勝率95%CI",
-                               "複勝率95%CI", "単勝回収率", "複勝回収率", "注意"]], hide_index=True,
-                         use_container_width=True,
-                         column_config={c: PCT for c in ("勝率", "連対率", "複勝率", "単勝回収率", "複勝回収率")})
-            top = t.head(25)
-            metric = st.radio("グラフ", ["複勝率", "勝率", "単勝回収率", "複勝回収率"], horizontal=True)
-            fig = px.bar(top, x="項目", y=metric, color_discrete_sequence=[BLUE],
-                         hover_data={"出走数": True, metric: ":.1%"})
-            fig.update_traces(marker_line_width=0)
-            if "回収率" in metric:
-                fig.add_hline(y=1.0, line_dash="dot", line_color="gray", annotation_text="100%")
-            fig.update_layout(yaxis_tickformat=".0%", height=380, margin=dict(l=10, r=10, t=30, b=10),
-                              xaxis_title=None, title=f"{dim}別の{metric}（出走数の多い順 上位25）")
-            st.plotly_chart(fig, use_container_width=True)
-            st.download_button("CSVで保存", t.to_csv(index=False).encode("utf-8-sig"), "stats.csv")
-
-# ======================================================================= レース予想
-with tab_pred:
-    c1, c2, c3, c4 = st.columns([2, 2, 1, 2])
-    today = dt.date.today()
-    nxt = today + dt.timedelta(days=(5 - today.weekday()) % 7)  # 次の土曜（今日が土日なら今日）
-    if today.weekday() == 6:
-        nxt = today
-    pdate = c1.date_input("日付", nxt, key="p_date")
-    venue = c2.selectbox("競馬場", list(VENUES.values()), index=4)
-    rno = c3.number_input("R", 1, 12, 11)
-    budget = c4.number_input("予算（円）", 1000, 1_000_000, 10000, step=1000,
-                             help="1/4ケリーで配分します。1レースで使うのは最大で予算の半分です。")
-    if st.button("予想する", type="primary"):
-        try:
-            pr = predictor()
-            with st.spinner("出馬表・オッズを取得して予想しています…（初めての馬は血統の取得に時間がかかります）"):
-                st.session_state["pred"] = pr.predict_race(str(pdate), venue, int(rno), budget=budget)
-        except Exception as e:  # noqa: BLE001
-            st.error(f"予想できませんでした：{e}")
-    p = st.session_state.get("pred")
-    if p is not None:
-        r = p.race
-        st.subheader(f"{r['date']} {r['venue']}{r['race_no']}R {r['race_name']}")
-        st.caption(f"{r['surface']}{r['distance']}m {r.get('direction') or ''}{r.get('inout') or ''}　"
-                   f"{r.get('class_code') or ''}　{r.get('field_size')}頭　馬場：{r.get('track_condition') or '未発表'}"
-                   f"　／　オッズ：{p.odds_status}")
-        for n in p.notes:
-            st.warning(n)
-
-        u = p.upset
-        k1, k2, k3 = st.columns(3)
-        k1.metric("荒れ度", f"{u['スコア']} / 100", u["判定"], delta_color="off")
-        k2.metric("予想ペース", p.pace["ペース"])
-        k3.metric("買い目", p.bet_summary["判断"],
-                  f"{p.bet_summary.get('点数', 0)}点 {p.bet_summary.get('合計金額', 0):,}円" if "点数" in p.bet_summary else None,
-                  delta_color="off")
-
-        st.markdown("### 1. 展開予想")
-        pc = p.pace
-        st.write(f"**{pc['ペース']}ペース**：{pc['コメント']}")
-        st.write(f"逃げ候補：{', '.join(pc['逃げ候補']) or 'なし'}　／　先行候補：{', '.join(pc['先行候補']) or 'なし'}")
-        st.table(pd.DataFrame([(k, "、".join(v)) for k, v in pc["隊列"].items() if v], columns=["位置", "馬"]))
-        st.write(f"このコースで有利：脚質 **{pc['有利な脚質'] or 'データ不足'}** ／ 枠 **{pc['有利な枠'] or 'データ不足'}**"
-                 f"（過去 {pc['コース過去レース数']} レース）")
-        for name, tbl in pc["コース成績"].items():
-            with st.expander(f"コース成績：{name}"):
-                st.dataframe(pct_cols(tbl, ["勝率", "複勝率", "単勝回収率", "複勝回収率"]), use_container_width=True,
-                             column_config={c: PCT for c in ("勝率", "複勝率", "単勝回収率", "複勝回収率")})
-
-        st.markdown("### 2. 各馬の評価")
-        tb = pct_cols(p.table, ["推定勝率", "推定複勝率", "買い目用勝率"])
-        st.caption("推定勝率・複勝率＝モデルの予想。買い目の期待値は、モデルと単勝オッズを合成した『買い目用勝率』で計算します。")
-        st.dataframe(tb, hide_index=True, use_container_width=True, column_config={
-            "推定勝率": PCT, "推定複勝率": PCT, "買い目用勝率": PCT,
-            "単勝オッズ": st.column_config.NumberColumn(format="%.1f"),
-            "期待値(単)": st.column_config.NumberColumn(format="%.2f"),
-            "根拠": st.column_config.TextColumn(width="large")})
-
-        st.markdown("### 3. 回収率重視の買い目")
-        s = p.bet_summary
-        if s["判断"] == "見送り推奨":
-            st.info(f"見送り推奨：{s['理由']}")
-        else:
-            st.success(f"{s['点数']}点・合計 {s['合計金額']:,} 円・平均期待値 {s['平均期待値']}")
-            st.dataframe(pct_cols(p.bets, ["推定確率"]).drop(columns=["ケリー"]), hide_index=True,
-                         use_container_width=True, column_config={
-                             "推定確率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f"),
-                             "期待値": st.column_config.NumberColumn(format="%.2f"),
-                             "金額": st.column_config.NumberColumn(format="%d 円")})
-        st.caption("期待値＝推定確率×オッズ。複勝・ワイドは下限オッズで計算。組み合わせの確率は推定勝率から"
-                   "Harville法で計算。オッズは締切までに変わるので、直前に見直してください。")
-
-        st.markdown("### 4. 荒れ度")
-        fig = go.Figure(go.Indicator(mode="gauge+number", value=u["スコア"],
-                                     gauge={"axis": {"range": [0, 100]}, "bar": {"color": BLUE},
-                                            "steps": [{"range": [0, 30], "color": "rgba(128,128,128,.08)"},
-                                                      {"range": [30, 50], "color": "rgba(128,128,128,.16)"},
-                                                      {"range": [50, 70], "color": "rgba(128,128,128,.24)"},
-                                                      {"range": [70, 100], "color": "rgba(128,128,128,.32)"}]},
-                                     title={"text": u["判定"]}))
-        fig.update_layout(height=230, margin=dict(l=20, r=20, t=50, b=10))
-        st.plotly_chart(fig, use_container_width=True)
-        st.dataframe(u["根拠"], hide_index=True, use_container_width=True)
-        if u["穴馬候補"]:
-            st.write("**穴馬候補**")
-            for h in u["穴馬候補"]:
-                st.write(f"- {h['馬番']} {h['馬名']}（{h['人気']}番人気）：{h['理由']}")
-        else:
-            st.caption("穴馬候補：なし")
-
-# ======================================================================= バックテスト
-with tab_bt:
-    from keiba.backtest import DEFAULT_STRATEGIES, Strategy, compare, equity_curve, load_market, run_backtest
-    st.caption("過去の各月について「その月より前のデータだけで学習したモデル」で予想し、買い方ごとの成績を比べます。"
-               "買う判断には確定オッズを使うので、実際より良く見える可能性があります。")
-    wf_path = resolve_path(CFG, "data/backtest/walk_forward_predictions.csv")
-    bc1, bc2 = st.columns(2)
-    bt_from = bc1.date_input("バックテスト開始日", dt.date.today() - dt.timedelta(days=180), key="bt_from")
-    step = bc2.selectbox("学習し直す間隔（月）", [1, 2, 3, 6], index=0)
-    if st.button("予測を作り直す（データ量によって数分〜数十分）"):
-        from keiba.model import load_training_frame, walk_forward
-        with st.spinner("walk-forward で予測しています…"):
-            feat = load_training_frame(ENGINE, CFG)
-            pred = walk_forward(feat, CFG, str(bt_from), step_months=step)
-            wf_path.parent.mkdir(parents=True, exist_ok=True)
-            pred.to_csv(wf_path, index=False)
-    if not wf_path.exists():
-        st.info("まだ予測がありません。上のボタンで作ってください。")
-    else:
-        pred = pd.read_csv(wf_path, dtype={"race_id": str, "horse_id": str})
-        ent = db.read_sql(ENGINE, "SELECT e.race_id, e.horse_no, r.date, e.odds_win, e.popularity FROM entries e "
-                                  "JOIN races r ON r.race_id=e.race_id")
-        ent["date"] = pd.to_datetime(ent["date"])
-        st.caption(f"予測済み：{pred['race_id'].nunique():,} レース")
-        with st.expander("自分の買い方を追加"):
-            a1, a2, a3 = st.columns(3)
-            btype = a1.selectbox("券種", ["単勝", "複勝", "馬連", "ワイド", "三連複"])
-            mev = a2.number_input("期待値の下限", 0.5, 5.0, 1.2, 0.05)
-            mpr = a3.number_input("推定確率の下限", 0.0, 0.9, 0.02, 0.01)
-            custom = Strategy(f"自分：{btype} 期待値{mev}以上 確率{mpr:.0%}以上", "ev", (btype,), mev, mpr)
-        names = [s.name for s in DEFAULT_STRATEGIES]
-        chosen = st.multiselect("比べる買い方", names, default=names[:4])
-        strategies = [s for s in DEFAULT_STRATEGIES if s.name in chosen] + [custom]
-        from keiba.model import load_current
-        _cur = load_current(CFG)
-        _a = CFG["betting"].get("market_alpha")
-        if not isinstance(_a, (int, float)):
-            _a = _cur.meta.get("market_alpha", 0.5) if _cur else 0.5
-        alpha = st.slider("モデルと市場オッズの合成比率 α（1=モデルだけ、0=オッズだけ）", 0.0, 1.0, float(_a), 0.05,
-                          help="期待値の判断に使う勝率 ∝ モデル^α × 市場^(1-α)。初期値は学習時に検証データで決めた値です。")
-        odds, pays = load_market(ENGINE, list(pred["race_id"].unique()))
-        res = run_backtest(pred, ent, odds, pays, strategies, alpha=alpha)
-        cmp_ = compare(res)
-        st.dataframe(pct_cols(cmp_, ["回収率", "的中率(点)", "的中率(レース)"]), hide_index=True,
-                     use_container_width=True,
-                     column_config={c: PCT for c in ("回収率", "的中率(点)", "的中率(レース)")} |
-                     {c: st.column_config.NumberColumn(format="%d 円") for c in ("投資額", "払戻額", "収支", "最大ドローダウン")})
-        curves = pd.concat([equity_curve(v).assign(買い方=k) for k, v in res.items() if len(v)], ignore_index=True)
-        if len(curves):
-            fig = px.line(curves, x="date", y="累積収支", color="買い方",
-                          color_discrete_sequence=[BLUE, ORANGE, "#1baf7a", "#eda100", "#e87ba4", "#008300",
-                                                   "#6250d6", "#e34948"])
-            fig.update_traces(line_width=2)
-            fig.add_hline(y=0, line_color="gray", line_width=1)
-            fig.update_layout(height=420, hovermode="x unified", margin=dict(l=10, r=10, t=30, b=10),
-                              legend=dict(orientation="h", y=-0.2), xaxis_title=None, yaxis_title="累積収支（円）",
-                              title="収支の推移")
-            st.plotly_chart(fig, use_container_width=True)
-        if any(len(v) for v in res.values()) and odds.empty:
-            st.warning("確定オッズ（馬連・ワイド・三連複・複勝）が無いため、それらの券種は計算できません。"
-                       "『データ更新』で確定オッズを取得してください。")
+    with st.popover("今のデータで学習し直す"):
+        st.write("数分〜十数分かかり、採用すると今のモデルと入れ替わります。")
+        if st.button("学習して採用する", type="primary"):
+            from keiba.model import adopt, train
+            with st.spinner("学習中…"):
+                b, m = train(ENGINE, CFG)
+                adopt(b, CFG, ENGINE, note="画面から学習")
+                predictor.clear()
+            st.success(f"モデル {b.version} を採用しました。")

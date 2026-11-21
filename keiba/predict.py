@@ -168,6 +168,8 @@ class Predictor:
                      odds_rows: pd.DataFrame | None = None) -> RacePrediction:
         race_id = find_race_id(self.col, date, venue, race_no)
         card = card or self.col.fetch_racecard(race_id, date)
+        if not card["entries"]:
+            raise ValueError("枠順（馬番）がまだ発表されていないため予想できません。発表後にもう一度試してください。")
         feat = self.predict_cards([card])
         return self.explain(card, feat, budget, live_odds, odds_rows)
 
@@ -424,6 +426,41 @@ def save_predictions(engine, feat: pd.DataFrame, pred: RacePrediction, version: 
                 "race_id": rid, "model_version": version, "bet_type": b["券種"], "combination": b["買い目"],
                 "amount": int(b["金額"]), "est_prob": float(b["推定確率"]), "odds": float(b["オッズ"]),
                 "expected_value": float(b["期待値"]), "created_at": now} for _, b in pred.bets.iterrows()])
+
+
+def to_summary(p: RacePrediction) -> dict:
+    """画面の「今日の予想」一覧用に、1レース分を JSON にできる形へまとめる。"""
+    def clean(v):
+        if isinstance(v, (np.integer,)):
+            return int(v)
+        if isinstance(v, (np.floating, float)):
+            return None if pd.isna(v) else round(float(v), 4)
+        if v is None or (not isinstance(v, str) and pd.isna(v)):
+            return None
+        return v
+
+    def records(df: pd.DataFrame) -> list[dict]:
+        return [{k: clean(v) for k, v in row.items()} for row in df.to_dict("records")]
+
+    race = {k: clean(v) for k, v in p.race.items() if isinstance(v, (str, int, float, np.integer, np.floating))
+            or v is None}
+    horses = p.table.drop(columns=["根拠"], errors="ignore")
+    return {
+        "race": race,
+        "odds_status": p.odds_status,
+        "notes": list(p.notes),
+        "decision": p.bet_summary.get("判断"),
+        "reason": p.bet_summary.get("理由"),
+        "total": p.bet_summary.get("合計金額", 0),
+        "n_bets": p.bet_summary.get("点数", 0),
+        "avg_ev": p.bet_summary.get("平均期待値"),
+        "bets": records(p.bets.drop(columns=["ケリー"], errors="ignore")),
+        "horses": records(horses),
+        "comments": {str(int(n)): c for n, c in zip(p.table["馬番"], p.table["根拠"])},
+        "pace": {"ペース": p.pace.get("ペース"), "コメント": p.pace.get("コメント")},
+        "upset": {"スコア": clean(p.upset.get("スコア")), "判定": p.upset.get("判定"),
+                  "穴馬候補": [{k: clean(v) for k, v in h.items()} for h in p.upset.get("穴馬候補", [])]},
+    }
 
 
 def format_text(p: RacePrediction) -> str:

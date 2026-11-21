@@ -20,7 +20,7 @@ from . import db
 from .collect import Collector
 from .config import load_config, resolve_path
 from .model import adopt, evaluate, load_current, load_training_frame, record_run, train
-from .predict import Predictor, format_text, save_predictions
+from .predict import Predictor, format_text, save_predictions, to_summary
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +38,8 @@ def auto_predict(date: str | None = None, cfg: dict | None = None, budget: int =
     col = Collector(cfg)
     d = dt.date.fromisoformat(date)
     # 前日までの結果（土曜の結果など）を先に取り込む
-    col.run(d - dt.timedelta(days=3), d - dt.timedelta(days=1), odds=True, horses=False, jockeys=True)
+    col.run(d - dt.timedelta(days=3), d - dt.timedelta(days=1), odds=True, horses=False, jockeys=False,
+            backlog=False)
     ids = col.upcoming_race_ids(date)
     if not ids:
         log.info("%s は開催がありません", date)
@@ -52,10 +53,13 @@ def auto_predict(date: str | None = None, cfg: dict | None = None, budget: int =
             continue
         if c["race"]["surface"] == "障害":
             continue  # 障害レースはモデルの対象外
+        if not c["entries"]:
+            log.warning("枠順がまだ発表されていないため予想できません %s（発表後にもう一度実行してください）", rid)
+            continue
         cards.append(c)
     pr = Predictor(cfg, collector=col)
     feat = pr.predict_cards(cards)
-    texts = []
+    texts, summaries = [], []
     for c in cards:
         rid = c["race"]["race_id"]
         try:
@@ -65,8 +69,13 @@ def auto_predict(date: str | None = None, cfg: dict | None = None, budget: int =
             continue
         save_predictions(col.engine, feat[feat["race_id"] == rid], p, pr.model.version)
         texts.append(format_text(p))
+        summaries.append(to_summary(p))
     out = report_dir(cfg) / f"predictions_{date}.txt"
     out.write_text(f"モデル {pr.model.version}\n\n" + "\n\n".join(texts), encoding="utf-8")
+    # 画面の「今日の予想」で使う一覧
+    (report_dir(cfg) / f"predictions_{date}.json").write_text(json.dumps(
+        {"date": date, "model": pr.model.version, "created_at": dt.datetime.now().isoformat(timespec="minutes"),
+         "budget": budget, "races": summaries}, ensure_ascii=False, indent=1), encoding="utf-8")
     log.info("%d レースを予想しました → %s", len(texts), out)
     return out
 

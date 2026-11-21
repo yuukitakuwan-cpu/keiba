@@ -274,10 +274,18 @@ class Collector:
 
     # ---------- まとめて実行 ----------
     def run(self, start, end, *, race_limit=None, horse_limit=None, odds=True,
-            horses=True, jockeys=True) -> dict:
+            horses=True, jockeys=True, backlog: bool = True) -> dict:
+        """backlog=False のときは、確定オッズを start〜end のレースだけ取る
+        （朝の自動予想で、過去の取り残しの取得に何時間もかからないように）。"""
         stats = self.collect_results(start, end, limit=race_limit)
         if odds and not self.stop_requested:
-            stats["odds_races"] = self.collect_final_odds()
+            ids = None
+            if not backlog:
+                q = select(db.races.c.race_id).where(
+                    db.races.c.date.between(str(_d(start)), str(_d(end))))
+                with self.engine.connect() as c:
+                    ids = [r[0] for r in c.execute(q)]
+            stats["odds_races"] = self.collect_final_odds(ids)
         if jockeys and not self.stop_requested:
             stats["jockeys"] = self.collect_jockey_details()
         if horses and not self.stop_requested:
