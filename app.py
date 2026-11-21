@@ -41,7 +41,9 @@ TARGET_ROI = 1.20  # 目標の回収率
 st.markdown("""
 <style>
 html, body, [class*="css"] {font-size: 16px;}
-.block-container {padding-top: 1.5rem; padding-left: 1.2rem; padding-right: 1.2rem; max-width: 1280px;}
+/* 上の固定ヘッダー（約3.75rem）にタブが隠れないように */
+.block-container {padding-top: 4.5rem; padding-left: 1.2rem; padding-right: 1.2rem; max-width: 1280px;}
+.stTabs [data-baseweb="tab"] p {font-size: 1rem; font-weight: 600;}
 /* ボタン・入力は指でも押しやすい高さに */
 .stButton button, .stDownloadButton button {min-height: 44px; font-weight: 600;}
 /* レースカード */
