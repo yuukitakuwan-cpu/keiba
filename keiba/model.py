@@ -57,6 +57,12 @@ def _prior_rate(df: pd.DataFrame, keys: list[str], name: str, prior_n: float = 2
                 rates=("win", "top3")) -> pd.DataFrame:
     """keys ごとに「前日までの」出走数と勝率・複勝率（事前分布で平滑化）を付ける。"""
     obs = df["_obs"]
+    missing = df[keys].isna().any(axis=1)
+    if missing.all():
+        # 血統をまだ取得していないなど、キーが全く無いときは全部 NaN
+        cols = [f"{name}_runs"] + ([f"{name}_win_rate"] if "win" in rates else []) \
+            + ([f"{name}_top3"] if "top3" in rates else [])
+        return pd.DataFrame(np.nan, index=df.index, columns=cols)
     tmp = pd.DataFrame({k: df[k] for k in keys})
     tmp["date"] = df["date"]
     tmp["n"] = obs
@@ -355,6 +361,24 @@ def load_training_frame(engine, cfg: dict | None = None) -> pd.DataFrame:
     return build_features(base)
 
 
+def adjust_valid_from(feat: pd.DataFrame, vf: pd.Timestamp, min_train_races: int,
+                      train_share: float = 0.7) -> pd.Timestamp:
+    """データが短くて検証開始日より前の学習データが足りないときは、
+    レースの古い順 train_share（既定7割）を学習、残りを検証にする日付へずらす。"""
+    races = feat.drop_duplicates("race_id")[["race_id", "date"]].sort_values("date")
+    n_before = int((races["date"] < vf).sum())
+    n_after = len(races) - n_before
+    if len(races) < 2 or (n_before >= min(min_train_races, len(races) * train_share) and n_after > 0):
+        return vf
+    new = races["date"].iloc[int(len(races) * train_share)]
+    if new <= races["date"].iloc[0]:
+        return vf
+    log.warning("検証開始日 %s では学習データが %d レースしかないため、%s に変更します"
+                "（データ %d レースの古い%d%%で学習）", vf.date(), n_before, new.date(),
+                len(races), int(train_share * 100))
+    return new
+
+
 def train(engine=None, cfg: dict | None = None, valid_from: str | None = None,
           until: str | None = None, save: bool = True, feat: pd.DataFrame | None = None) -> tuple[ModelBundle, dict]:
     """時系列で分けて学習・検証し、最後に全期間で学習し直したモデルを返す。
@@ -373,7 +397,7 @@ def train(engine=None, cfg: dict | None = None, valid_from: str | None = None,
     last = feat["date"].max()
     if valid_from is None:
         valid_from = (last - pd.DateOffset(months=cfg["model"]["valid_months"])).strftime("%Y-%m-%d")
-    vf = pd.Timestamp(valid_from)
+    vf = adjust_valid_from(feat, pd.Timestamp(valid_from), cfg["model"].get("min_train_races", 300))
     tr, va = feat[feat["date"] < vf], feat[feat["date"] >= vf]
     if tr["race_id"].nunique() < cfg["model"].get("min_train_races", 300):
         log.warning("学習データが少なすぎます（%d レース）。結果は参考程度にしてください。", tr["race_id"].nunique())

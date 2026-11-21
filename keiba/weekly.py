@@ -177,12 +177,25 @@ def weekly(cfg: dict | None = None, today: dt.date | None = None) -> Path:
     else:
         record_run(new, cfg, eng, adopted=False, note="週次再学習: " + reason)
     lines += [f"- 新モデル: {new.version}（学習データ {new.meta['train_from']}〜{new.meta['data_until']}）",
-              f"- 検証期間: {valid_from}〜 / {m_new['races']} レース",
+              f"- 検証期間: {new.meta['valid_from']}〜 / {m_new['races']} レース",
               f"- 検証成績: ◎勝率 {m_new['top1_win_hit']:.3f} / ◎複勝率 {m_new['top1_top3_hit']:.3f} / "
               f"logloss(複勝) {m_new['logloss_top3']:.4f} / AUC(複勝) {m_new.get('auc_top3', float('nan')):.3f}",
+              _market_line(m_new),
               f"- 採用: {'する' if adopted else 'しない'}（{reason}）", "",
               "### 特徴量の重要度（上位15）", new.importance().head(15).to_string(index=False)]
     return _write(cfg, today, lines)
+
+
+def _market_line(m: dict) -> str:
+    """モデルが市場（単勝オッズ）より当たっているかを1行で。"""
+    ll, mk = m.get("logloss_win"), m.get("logloss_win_market")
+    if ll is None or mk is None:
+        return "- 市場との比較: オッズが無いため比較できません"
+    a = m.get("market_alpha")
+    verdict = ("モデルの方が良い" if ll < mk else
+               "市場の方が良い（α=0 のときは期待値が1を超えにくく、買い目はほとんど出ません）"
+               if not a else "市場の方が良いが、合成すると改善")
+    return (f"- 市場との比較: logloss(単勝) モデル {ll:.4f} / 市場 {mk:.4f} / 合成比率 α={a} → {verdict}")
 
 
 def _write(cfg, today, lines) -> Path:
