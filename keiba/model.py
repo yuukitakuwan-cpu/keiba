@@ -21,6 +21,8 @@ from sklearn.metrics import log_loss, roc_auc_score
 
 from . import db
 from .config import load_config, resolve_path
+from .extra_features import (SPEED_FEATURES, TRAINING_FEATURES, add_horse_speed_history, add_speed_features,
+                             add_training_features, load_trainings)
 from .features import add_derived, load_base
 
 log = logging.getLogger(__name__)
@@ -49,7 +51,7 @@ FEATURES = [
     # レース内での相対値・展開
     "rel_finish_ratio_mean5", "rel_time_behind_mean3", "rel_early_pos", "rank_early_pos",
     "n_front_runners", "rel_h_top3_rate", "rel_j_top3_rate",
-]
+] + SPEED_FEATURES + TRAINING_FEATURES
 
 
 # ------------------------------------------------------------------ 特徴量
@@ -123,6 +125,8 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     for c in ("time_behind", "finish_ratio", "last3f_rank", "early_pos", "late_pos", "is_nige"):
         df.loc[df["_obs"] == 0, c] = np.nan
 
+    df = add_speed_features(df)
+
     df["is_inner_course"] = (df["inout"] == "内").astype(float)
     df["horse_no_ratio"] = df["horse_no"].astype(float) / df["field_size"]
     df["dist_diff"] = df["distance"] - df.groupby("horse_id")["distance"].shift(1)
@@ -160,6 +164,7 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     df.loc[df["_obs"] == 0, "_prize"] = np.nan
     df["h_prize_mean3"] = past_mean("_prize", 3)
     df = df.sort_values(["date", "race_id", "horse_no"]).reset_index(drop=True)
+    df = add_horse_speed_history(df)
 
     # 条件別の馬の成績（前日まで）
     df["h_dist_band"] = df["distance_band"]
@@ -211,8 +216,9 @@ def _lgb_params(cfg: dict) -> dict:
     return p
 
 
-def _to_matrix(df: pd.DataFrame, categories: dict | None = None) -> tuple[pd.DataFrame, dict]:
-    X = df[FEATURES].copy()
+def _to_matrix(df: pd.DataFrame, categories: dict | None = None,
+               features: list[str] | None = None) -> tuple[pd.DataFrame, dict]:
+    X = df.reindex(columns=features or FEATURES).copy()
     cats = categories or {c: list(X[c].astype(str).dropna().unique()) for c in CATEGORICAL}
     for c in CATEGORICAL:
         X[c] = pd.Categorical(X[c].astype(str), categories=cats[c])
@@ -278,11 +284,15 @@ class ModelBundle:
         self.meta = meta
 
     @property
+    def features(self) -> list[str]:
+        return self.meta.get("features") or FEATURES
+
+    @property
     def version(self) -> str:
         return self.meta["version"]
 
     def predict(self, feat: pd.DataFrame) -> pd.DataFrame:
-        X, _ = _to_matrix(feat, self.categories)
+        X, _ = _to_matrix(feat, self.categories, self.features)
         rw = self.win_model.predict_proba(X)[:, 1]
         rt = self.top3_model.predict_proba(X)[:, 1]
         pw, pt = normalize_probs(feat, rw, rt)
@@ -293,7 +303,7 @@ class ModelBundle:
 
     def importance(self) -> pd.DataFrame:
         imp = pd.DataFrame({
-            "特徴量": FEATURES,
+            "特徴量": self.features,
             "重要度(勝率)": self.win_model.booster_.feature_importance("gain"),
             "重要度(複勝率)": self.top3_model.booster_.feature_importance("gain"),
         })
@@ -358,7 +368,7 @@ def evaluate(pred: pd.DataFrame, truth: pd.DataFrame) -> dict:
 def load_training_frame(engine, cfg: dict | None = None) -> pd.DataFrame:
     base = load_base(engine, with_payouts=False)
     base = base[base["surface"] != "障害"]  # 障害は別物なので除外
-    return build_features(base)
+    return add_training_features(build_features(base), load_trainings(engine))
 
 
 def adjust_valid_from(feat: pd.DataFrame, vf: pd.Timestamp, min_train_races: int,

@@ -23,6 +23,7 @@ from .collect import Collector
 from .config import load_config
 from .constants import CLASS_RANK, VENUE_CODE_BY_NAME, VENUES
 from .features import add_derived, load_base, load_raw
+from .extra_features import add_training_features, load_trainings
 from .model import ModelBundle, blend_with_market, build_features, load_current
 from .stats import summarize, upset_rate
 
@@ -156,6 +157,7 @@ class Predictor:
         allrows = pd.concat([hist, targets], ignore_index=True)
         allrows["_obs"] = allrows["_obs"].astype(int)
         feat = build_features(add_derived(allrows))
+        feat = add_training_features(feat, load_trainings(self.engine))
         tgt = feat[feat["race_id"].isin(target_ids)].copy()
         pred = self.model.predict(tgt)
         tgt["p_win"] = pred["p_win"].to_numpy()
@@ -215,7 +217,9 @@ class Predictor:
             rows["p_win_bet"] = rows["p_win"]
         pace = self.pace_forecast(rows, race)
         table = self.horse_table(rows, race)
-        probs = combo_probs(rows[["horse_no", "p_win_bet", "p_top3"]].rename(columns={"p_win_bet": "p_win"}))
+        lam = self.cfg.get("betting", {}).get("harville_lambda")
+        probs = combo_probs(rows[["horse_no", "p_win_bet", "p_top3"]].rename(columns={"p_win_bet": "p_win"}),
+                            tuple(lam) if lam else None)
         bc = BetConfig.from_cfg(self.cfg)
         cands = candidates(probs, mk, bc) if mk else candidates(probs, {}, bc)
         bets = allocate(cands, budget, bc)

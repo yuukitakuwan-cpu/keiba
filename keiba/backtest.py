@@ -55,7 +55,7 @@ def load_market(engine, race_ids: list[str]) -> tuple[pd.DataFrame, pd.DataFrame
 
 def run_backtest(pred: pd.DataFrame, entries: pd.DataFrame, odds: pd.DataFrame,
                  payouts: pd.DataFrame, strategies: list[Strategy],
-                 alpha: float | None = 0.5) -> dict[str, pd.DataFrame]:
+                 alpha: float | None = 0.5, lam: tuple[float, float] | None = None) -> dict[str, pd.DataFrame]:
     """戦略ごとの買い目一覧（race_id, date, 券種, 買い目, 金額, 払戻）を返す。
 
     alpha: モデルと市場オッズを合成する比率（1 または None ならモデルだけ）
@@ -97,7 +97,7 @@ def run_backtest(pred: pd.DataFrame, entries: pd.DataFrame, odds: pd.DataFrame,
                 if any(bt not in mk for bt in s.bet_types if bt != "単勝"):
                     if s.mode == "ev":
                         continue  # このレースはオッズが無いので判定しない
-                probs = probs or combo_probs(g)
+                probs = probs or combo_probs(g, lam)
                 bc = BetConfig(min_ev=s.min_ev, min_prob=s.min_prob, max_tickets_per_type=s.max_tickets,
                                bet_types=tuple(bt for bt in s.bet_types if bt in mk))
                 c = candidates(probs, mk, bc)

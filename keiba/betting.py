@@ -14,23 +14,30 @@ import numpy as np
 import pandas as pd
 
 
-def harville_tables(p_win: dict[int, float]) -> dict[str, dict[str, float]]:
+def harville_tables(p_win: dict[int, float], lam: tuple[float, float] | None = None) -> dict[str, dict[str, float]]:
     """馬番→勝率 から、馬連・ワイド・三連複・複勝(Harville)の確率を返す。
 
     キーは '3-7' のような小さい順のハイフン区切り。
+    lam=(λ2, λ3)：2着・3着の確率を勝率^λ に比例させる補正（Lo & Bacon-Shone）。
+    Harville 法は人気馬が2・3着に来る確率を高く見積もりがちなので、λ<1 で人気馬の比重を下げる。
+    (1, 1) なら元の Harville 法。
     """
     nos = sorted(p_win)
     p = np.array([max(p_win[n], 1e-9) for n in nos])
     p = p / p.sum()
+    l2, l3 = lam or (1.0, 1.0)
+    q = p ** l2 / (p ** l2).sum()
+    r = p ** l3 / (p ** l3).sum()
     n = len(nos)
     trio: dict[tuple, float] = {}
     exacta = np.zeros((n, n))
     for i in range(n):
         for j in range(n):
             if i != j:
-                exacta[i, j] = p[i] * p[j] / (1 - p[i])
+                exacta[i, j] = p[i] * q[j] / (1 - q[i])
     for i, j, k in itertools.permutations(range(n), 3):
-        pr = exacta[i, j] * p[k] / (1 - p[i] - p[j]) if (1 - p[i] - p[j]) > 1e-9 else 0.0
+        rest = 1 - r[i] - r[j]
+        pr = exacta[i, j] * r[k] / rest if rest > 1e-9 else 0.0
         key = tuple(sorted((i, j, k)))
         trio[key] = trio.get(key, 0.0) + pr
     out = {"馬連": {}, "ワイド": {}, "三連複": {}, "複勝(H)": {}}
@@ -47,14 +54,14 @@ def harville_tables(p_win: dict[int, float]) -> dict[str, dict[str, float]]:
     return out
 
 
-def combo_probs(pred: pd.DataFrame) -> dict[str, dict[str, float]]:
+def combo_probs(pred: pd.DataFrame, lam: tuple[float, float] | None = None) -> dict[str, dict[str, float]]:
     """1レース分の予測（horse_no, p_win, p_top3）→ 券種ごとの確率。
 
     複勝は「モデルの p_top3」と「p_win から Harville で出した3着内率」の平均を使う
     （p_win を市場と合成したときに、複勝も同じ方向に補正されるようにするため）。
     """
     pw = dict(zip(pred["horse_no"].astype(int), pred["p_win"]))
-    t = harville_tables(pw)
+    t = harville_tables(pw, lam)
     place = {str(int(n)): float(0.5 * p + 0.5 * t["複勝(H)"][str(int(n))])
              for n, p in zip(pred["horse_no"], pred["p_top3"])}
     probs = {
