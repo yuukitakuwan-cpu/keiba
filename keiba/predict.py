@@ -24,7 +24,7 @@ from .config import load_config
 from .constants import CLASS_RANK, VENUE_CODE_BY_NAME, VENUES
 from .features import add_derived, load_base, load_raw
 from .extra_features import add_training_features, load_trainings
-from .model import ModelBundle, blend_with_market, build_features, load_current
+from .model import ModelBundle, blend_with_market, build_features, load_current, order_score
 from .stats import summarize, upset_rate
 
 log = logging.getLogger(__name__)
@@ -162,6 +162,7 @@ class Predictor:
         pred = self.model.predict(tgt)
         tgt["p_win"] = pred["p_win"].to_numpy()
         tgt["p_top3"] = pred["p_top3"].to_numpy()
+        tgt["score"] = pred["score"].to_numpy()
         return tgt
 
     # -------------------------------------------------------------- 1レース
@@ -299,19 +300,25 @@ class Predictor:
 
     # -------------------------------------------------------------- 各馬
     def horse_table(self, rows: pd.DataFrame, race: dict) -> pd.DataFrame:
-        r = rows.sort_values("p_win", ascending=False).copy()
+        # 予想着順（ランキングモデルの点数順。無ければ勝率順）で上から ◎○▲△△
+        r = rows.copy()
+        if "score" in r.columns and r["score"].notna().all():
+            w = float((self.cfg.get("model", {}).get("rank", {}) or {}).get("market_weight", 0.6))
+            r["_order"] = order_score(r, "score", "odds_win", w).to_numpy()
+        else:
+            r["_order"] = r["p_win"]
+        r = r.sort_values(["_order", "p_win"], ascending=False)
+        r["予想着順"] = np.arange(1, len(r) + 1)
         r["印"] = ""
-        r.iloc[:3, r.columns.get_loc("印")] = MARKS[:3]
-        rest = r.iloc[3:].sort_values("p_top3", ascending=False).index[:2]
-        r.loc[rest, "印"] = "△"
+        r.iloc[:len(MARKS), r.columns.get_loc("印")] = MARKS[:len(r)]
         r["根拠"] = [self.comment(x, rows, race) for _, x in r.iterrows()]
         r["期待値(単)"] = r["p_win_bet"] * r["odds_win"]
-        out = r[["印", "horse_no", "frame_no", "horse_name", "jockey_name", "p_win", "p_top3", "odds_win",
+        out = r[["予想着順", "印", "horse_no", "frame_no", "horse_name", "jockey_name", "p_win", "p_top3", "odds_win",
                  "popularity", "p_win_bet", "期待値(単)", "根拠"]].rename(columns={
                      "horse_no": "馬番", "frame_no": "枠", "horse_name": "馬名", "jockey_name": "騎手",
                      "p_win": "推定勝率", "p_top3": "推定複勝率", "odds_win": "単勝オッズ", "popularity": "人気",
                      "p_win_bet": "買い目用勝率"})
-        return out.sort_values("推定勝率", ascending=False).reset_index(drop=True)
+        return out.reset_index(drop=True)
 
     @staticmethod
     def comment(x: pd.Series, rows: pd.DataFrame, race: dict) -> str:

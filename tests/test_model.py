@@ -36,3 +36,33 @@ def test_adjust_valid_from_short_data():
     vf = pd.Timestamp("2026-07-09")
     assert adjust_valid_from(df, vf, min_train_races=10) == vf
     assert np.isfinite(vf.value)
+
+
+def test_order_metrics_perfect_and_reversed():
+    from keiba.model import order_metrics
+    d = pd.DataFrame({"race_id": ["a"] * 5 + ["b"] * 5, "finish_pos": [1, 2, 3, 4, 5] * 2,
+                      "s": [5, 4, 3, 2, 1, 1, 2, 3, 4, 5]})
+    m = order_metrics(d, "s")
+    assert m["order_races"] == 2
+    assert abs(m["spearman"] - 0.0) < 1e-9          # +1 と -1 の平均
+    assert m["top1_win"] == 0.5 and m["tierce_hit"] == 0.5 and m["trio_hit"] == 0.5
+    assert abs(m["top3_overlap"] - (3 + 1) / 6) < 1e-9
+
+
+def test_order_metrics_skips_small_fields_and_missing():
+    from keiba.model import order_metrics
+    d = pd.DataFrame({"race_id": ["a"] * 3 + ["b"] * 5, "finish_pos": [1, 2, 3, 1, 2, 3, 4, None],
+                      "s": [3, 2, 1, 4, 3, 2, 1, 9]})
+    m = order_metrics(d, "s")
+    assert m["order_races"] == 1 and abs(m["spearman"] - 1) < 1e-9
+
+
+def test_order_score_blends_market_and_falls_back():
+    from keiba.model import order_score
+    d = pd.DataFrame({"race_id": ["a"] * 3 + ["b"] * 3, "score": [3.0, 2.0, 1.0] * 2,
+                      "odds_win": [10.0, 5.0, 2.0, np.nan, 5.0, 2.0]})
+    s = order_score(d, market_weight=0.6)
+    # a：オッズの方が重いので並びが逆になる / b：オッズが欠けているのでランキングの点数だけ
+    assert s.iloc[2] > s.iloc[0]
+    assert s.iloc[3] > s.iloc[4] > s.iloc[5]
+    assert (order_score(d, market_weight=0) .iloc[:3].diff().dropna() < 0).all()

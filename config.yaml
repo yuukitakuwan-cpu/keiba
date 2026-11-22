@@ -39,6 +39,12 @@ model:
   min_train_races: 300
   # バックテスト（walk-forward）で毎回学習する木の数
   walk_forward_trees: 300
+  # 着順を学習するランキングモデル（予想着順・印の並びに使う）
+  rank:
+    enabled: true
+    label: linear        # linear=全馬の並びを同じ重さで / graded=上位5頭を重視
+    # 予想着順は「ランキングの点数」と「単勝オッズ」を混ぜて決める（オッズの比率）
+    market_weight: 0.6
   lightgbm:
     n_estimators: 600
     learning_rate: 0.03

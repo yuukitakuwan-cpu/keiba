@@ -189,6 +189,10 @@ with st.sidebar:
         st.caption(f"版 {meta['version']}｜データ 〜{meta.get('data_until')}｜合成比率 α={a}")
         if m.get("top1_win_hit") is not None:
             st.caption(f"検証：◎の勝率 {m['top1_win_hit']:.0%}（1番人気 {m.get('fav_win_hit') or 0:.0%}）")
+        o, om = m.get("order_blend") or m.get("order") or {}, m.get("order_market") or {}
+        if o:
+            st.caption(f"着順の一致度：順位相関 {o['spearman']:.3f}（人気順 {om.get('spearman', float('nan')):.3f}）・"
+                       f"上位3頭の的中 {o['top3_overlap']:.0%}（人気順 {om.get('top3_overlap', float('nan')):.0%}）")
 
     st.markdown("#### データ")
     s = db_status()
@@ -286,7 +290,7 @@ with tab_today:
                     st.caption(r["reason"])
                 with st.expander("各馬・根拠"):
                     hs = pd.DataFrame(r["horses"])
-                    keep = [c for c in ("印", "馬番", "馬名", "騎手", "推定勝率", "単勝オッズ", "人気") if c in hs]
+                    keep = [c for c in ("予想着順", "印", "馬番", "馬名", "騎手", "推定勝率", "単勝オッズ", "人気") if c in hs]
                     st.dataframe(hs[keep], hide_index=True, use_container_width=True, column_config={
                         "推定勝率": st.column_config.ProgressColumn(format="%.2f", min_value=0, max_value=max(
                             0.3, float(hs["推定勝率"].max() if "推定勝率" in hs else 0.3))),
@@ -585,14 +589,18 @@ with tab_data:
     if len(runs):
         mt = pd.json_normalize(runs["metrics"].map(json.loads))
         show_ = pd.concat([runs[["version", "adopted", "train_until", "note"]], mt[[
-            c for c in ("races", "top1_win_hit", "fav_win_hit", "logloss_win", "logloss_win_market", "market_alpha")
+            c for c in ("races", "order_blend.spearman", "order.spearman", "order_market.spearman", "order.top3_overlap",
+                        "order.trio_hit", "top1_win_hit", "fav_win_hit", "logloss_win", "logloss_win_market",
+                        "market_alpha")
             if c in mt]]], axis=1)
         show_.columns = [{"version": "版", "adopted": "採用", "train_until": "データ最終日", "note": "メモ",
                           "races": "検証レース", "top1_win_hit": "◎勝率", "fav_win_hit": "1番人気勝率",
                           "logloss_win": "logloss(モデル)", "logloss_win_market": "logloss(市場)",
-                          "market_alpha": "α"}.get(x, x) for x in show_.columns]
+                          "market_alpha": "α", "order_blend.spearman": "順位相関(予想)", "order.spearman": "順位相関(モデルのみ)", "order_market.spearman": "順位相関(人気順)",
+                          "order.top3_overlap": "上位3頭的中", "order.trio_hit": "3連複的中"}.get(x, x)
+                         for x in show_.columns]
         st.dataframe(show_, hide_index=True, use_container_width=True)
-        st.caption("logloss は小さいほど良い。モデルが市場より小さくなれば、オッズ以上の情報を持てている。")
+        st.caption("順位相関は予想の並びと実際の着順の一致度（1 で完全一致）。logloss は小さいほど良い。モデルが市場より小さくなれば、オッズ以上の情報を持てている。")
     else:
         st.info("まだ学習したモデルがありません。")
     with st.popover("今のデータで学習し直す"):

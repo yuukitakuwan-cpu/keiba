@@ -189,10 +189,23 @@ def weekly(cfg: dict | None = None, today: dt.date | None = None) -> Path:
               f"- 検証期間: {new.meta['valid_from']}〜 / {m_new['races']} レース",
               f"- 検証成績: ◎勝率 {m_new['top1_win_hit']:.3f} / ◎複勝率 {m_new['top1_top3_hit']:.3f} / "
               f"logloss(複勝) {m_new['logloss_top3']:.4f} / AUC(複勝) {m_new.get('auc_top3', float('nan')):.3f}",
+              _order_line(m_new),
               _market_line(m_new),
               f"- 採用: {'する' if adopted else 'しない'}（{reason}）", "",
               "### 特徴量の重要度（上位15）", new.importance().head(15).to_string(index=False)]
     return _write(cfg, today, lines)
+
+
+def _order_line(m: dict) -> str:
+    """予想の並びと実際の着順の一致度を1行で（人気順と比べる）。"""
+    o, om = m.get("order_blend") or m.get("order") or {}, m.get("order_market") or {}
+    if not o:
+        return "- 着順の一致度: （データなし）"
+    f = lambda d, k, pct=False: "-" if k not in d else (f"{d[k]:.1%}" if pct else f"{d[k]:.3f}")
+    return (f"- 着順の一致度: 順位相関 {f(o, 'spearman')}（人気順 {f(om, 'spearman')}）/ "
+            f"上位3頭の的中 {f(o, 'top3_overlap', True)}（人気順 {f(om, 'top3_overlap', True)}）/ "
+            f"3連複 {f(o, 'trio_hit', True)}（{f(om, 'trio_hit', True)}）/ "
+            f"3連単 {f(o, 'tierce_hit', True)}（{f(om, 'tierce_hit', True)}）")
 
 
 def _market_line(m: dict) -> str:

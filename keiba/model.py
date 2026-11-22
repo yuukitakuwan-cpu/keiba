@@ -277,11 +277,12 @@ def fit_alpha(pred: pd.DataFrame, truth: pd.DataFrame) -> tuple[float, float]:
 
 
 class ModelBundle:
-    def __init__(self, win_model, top3_model, categories, meta):
+    def __init__(self, win_model, top3_model, categories, meta, rank_model=None):
         self.win_model = win_model
         self.top3_model = top3_model
         self.categories = categories
         self.meta = meta
+        self.rank_model = rank_model  # 着順を学習したランキングモデル（無ければ勝率で並べる）
 
     @property
     def features(self) -> list[str]:
@@ -299,6 +300,9 @@ class ModelBundle:
         out = feat[["race_id", "horse_no", "horse_id"]].copy()
         out["p_win"] = pw
         out["p_top3"] = pt
+        # 予想の並び：ランキングモデルがあればその点数、無ければ勝率
+        rm = getattr(self, "rank_model", None)
+        out["score"] = rm.predict(X) if rm is not None else np.log(np.clip(pw, 1e-9, 1))
         return out
 
     def importance(self) -> pd.DataFrame:
@@ -341,9 +345,101 @@ def fit_models(train: pd.DataFrame, cfg: dict, n_estimators: int | None = None,
     return models, cats, best
 
 
+def _rank_labels(pos: pd.Series, kind: str) -> tuple[np.ndarray, list[int]]:
+    """着順をランキング学習の関連度に変える。取消・中止など着順なしは最下位扱い。"""
+    pos = pos.fillna(18).clip(upper=18)
+    if kind == "linear":   # 全馬の並びを同じ重さで（1着=17 … 18着=0）
+        return (18 - pos).clip(lower=0).astype(int).to_numpy(), list(range(19))
+    # graded：上位5頭を重視（1着=5 … 5着=1、6着以下=0）
+    return (6 - pos).clip(lower=0).astype(int).to_numpy(), [0, 1, 3, 7, 15, 31]
+
+
+def fit_ranker(train: pd.DataFrame, cfg: dict, cats: dict, valid: pd.DataFrame | None = None,
+               n_estimators: int | None = None):
+    """着順を直接学習するランキングモデル（LightGBM lambdarank）。(model, best_iteration) を返す。"""
+    rc = cfg["model"].get("rank", {}) or {}
+    kind = rc.get("label", "linear")
+    params = dict(cfg["model"]["lightgbm"])
+    params.update(objective="lambdarank", verbose=-1, random_state=42,
+                  lambdarank_truncation_level=rc.get("truncation_level", 10 if kind == "graded" else 18),
+                  n_estimators=n_estimators or rc.get("n_estimators", 1500))
+    tr = train.sort_values(["race_id", "horse_no"])
+    X, _ = _to_matrix(tr, cats)
+    y, gain = _rank_labels(tr["finish_pos"], kind)
+    params["label_gain"] = gain
+    m = lgb.LGBMRanker(**params)
+    kw = {}
+    if valid is not None and len(valid):
+        va = valid.sort_values(["race_id", "horse_no"])
+        Xv, _ = _to_matrix(va, cats)
+        kw = dict(eval_set=[(Xv, _rank_labels(va["finish_pos"], kind)[0])],
+                  eval_group=[va.groupby("race_id", sort=False).size().to_numpy()], eval_at=[3, 5],
+                  callbacks=[lgb.early_stopping(100, verbose=False)])
+    m.fit(X, y, group=tr.groupby("race_id", sort=False).size().to_numpy(), **kw)
+    best = int(m.best_iteration_ or params["n_estimators"]) if kw else params["n_estimators"]
+    return m, best
+
+
+def order_score(df: pd.DataFrame, score_col: str = "score", odds_col: str = "odds_win",
+                market_weight: float = 0.6) -> pd.Series:
+    """予想着順を決める点数：ランキングの点数と市場（log 単勝オッズ）をレース内で標準化して混ぜる。
+
+    検証（2025-11〜2026-11）では市場 6 割で、順位相関・着順のずれともにオッズ順を上回った。
+    オッズが無い馬・レースはランキングの点数だけで並べる。
+    """
+    def z(v: pd.Series) -> pd.Series:
+        gv = v.groupby(df["race_id"])
+        return (v - gv.transform("mean")) / gv.transform("std").replace(0, np.nan)
+    zs = z(df[score_col].astype(float)).fillna(0)
+    if odds_col not in df.columns or market_weight <= 0:
+        return zs
+    zm = z(-np.log(pd.to_numeric(df[odds_col], errors="coerce").where(lambda o: o > 0)))
+    has = zm.notna().groupby(df["race_id"]).transform("all")  # 一部の馬だけオッズありなら使わない
+    return ((1 - market_weight) * zs + market_weight * zm.fillna(0)).where(has, zs)
+
+
+def order_metrics(d: pd.DataFrame, score_col: str, pos_col: str = "finish_pos") -> dict:
+    """予想の並び（score が大きいほど上位）と実際の着順がどれだけ一致したか。
+
+    着順のある馬が4頭以上のレースだけを使う。
+    - spearman：予想順位と着順の順位相関（1 で完全一致、0 で無関係）。レースごとに出して平均
+    - rank_mae：予想順位と着順のずれ（頭数）の平均
+    - top3_overlap：予想の上位3頭のうち実際に3着以内だった割合
+    - trio_hit：予想上位3頭が3着以内の3頭と一致（3連複的中）した割合
+    - tierce_hit：予想上位3頭が着順どおり（3連単的中）だった割合
+    - top1_win：予想1位が勝った割合
+    """
+    x = d[["race_id", score_col, pos_col]].dropna().copy()
+    x = x[x.groupby("race_id")[pos_col].transform("size") >= 4]
+    if x.empty:
+        return {}
+    g = x.groupby("race_id")
+    x["pr"] = g[score_col].rank(ascending=False, method="first")
+    x["ar"] = g[pos_col].rank(method="average")
+    # レースごとの Pearson（順位どうしなので Spearman）
+    for c in ("pr", "ar"):
+        x[c + "_c"] = x[c] - x.groupby("race_id")[c].transform("mean")
+    x["xy"], x["xx"], x["yy"] = x["pr_c"] * x["ar_c"], x["pr_c"] ** 2, x["ar_c"] ** 2
+    s = x.groupby("race_id")[["xy", "xx", "yy"]].sum()
+    rho = s["xy"] / np.sqrt(s["xx"] * s["yy"])
+    top = x[x["pr"] <= 3]
+    in3 = (top[pos_col] <= 3).groupby(top["race_id"]).sum()
+    exact = ((top[pos_col] == top["pr"]).groupby(top["race_id"]).sum() == 3)
+    return {
+        "order_races": int(len(s)),
+        "spearman": float(rho.mean()),
+        "rank_mae": float((x["pr"] - x["ar"]).abs().mean()),
+        "top3_overlap": float(in3.mean() / 3),
+        "trio_hit": float((in3 == 3).mean()),
+        "tierce_hit": float(exact.mean()),
+        "top1_win": float((top.loc[top["pr"] == 1, pos_col] == 1).mean()),
+    }
+
+
 def evaluate(pred: pd.DataFrame, truth: pd.DataFrame) -> dict:
-    d = pred.merge(truth[["race_id", "horse_no", "is_win", "is_top3", "popularity", "odds_win"]],
-                   on=["race_id", "horse_no"])
+    cols = [c for c in ("race_id", "horse_no", "is_win", "is_top3", "popularity", "odds_win", "finish_pos")
+            if c in truth.columns]
+    d = pred.merge(truth[cols], on=["race_id", "horse_no"])
     d = d.dropna(subset=["is_win"])
     m = {"races": int(d["race_id"].nunique()), "rows": int(len(d))}
     eps = 1e-6
@@ -362,6 +458,14 @@ def evaluate(pred: pd.DataFrame, truth: pd.DataFrame) -> dict:
         m["logloss_win_market"] = float(log_loss(mk["is_win"], mk["p_mkt"].clip(eps, 1 - eps), labels=[0, 1]))
         fav = d[d["popularity"] == 1]
         m["fav_win_hit"] = float(fav["is_win"].mean()) if len(fav) else None
+    # 着順の一致度（予想の並び vs 実際の着順）。市場（オッズ順）も同じ物差しで出す
+    if "finish_pos" in d.columns:
+        sc = "score" if "score" in d.columns else "p_win"
+        m["order"] = order_metrics(d, sc)
+        if d["odds_win"].notna().any():
+            m["order_market"] = order_metrics(d.assign(_mkt=-d["odds_win"]), "_mkt")
+            if sc == "score":  # 実際に画面で使う「ランキング＋市場」の並び
+                m["order_blend"] = order_metrics(d.assign(_b=order_score(d)), "_b")
     return m
 
 
@@ -418,10 +522,12 @@ def train(engine=None, cfg: dict | None = None, valid_from: str | None = None,
              va["date"].max().date(), va["race_id"].nunique())
 
     models, cats, best = fit_models(tr, cfg, valid=va)
-    vb = ModelBundle(models["is_win"], models["is_top3"], cats, {})
+    use_rank = (cfg["model"].get("rank", {}) or {}).get("enabled", True)
+    rank_m, rank_best = fit_ranker(tr, cfg, cats, valid=va) if use_rank else (None, 0)
+    vb = ModelBundle(models["is_win"], models["is_top3"], cats, {}, rank_m)
     vpred = vb.predict(va)
     metrics = evaluate(vpred, va)
-    metrics["best_iteration"] = best
+    metrics["best_iteration"] = {**best, "rank": rank_best}
     alpha, ll_blend = fit_alpha(vpred, va)
     metrics["market_alpha"] = alpha
     metrics["logloss_win_blend"] = ll_blend
@@ -429,6 +535,8 @@ def train(engine=None, cfg: dict | None = None, valid_from: str | None = None,
     # 本番用：全期間で学習し直す
     n_est = max(50, int(np.mean(list(best.values())) * 1.1))
     full_models, full_cats, _ = fit_models(feat, cfg, n_estimators=n_est)
+    full_rank = (fit_ranker(feat, cfg, full_cats, n_estimators=max(50, int(rank_best * 1.1)))[0]
+                 if use_rank else None)
     version = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     meta = {
         "version": version,
@@ -440,7 +548,7 @@ def train(engine=None, cfg: dict | None = None, valid_from: str | None = None,
         "metrics": metrics,
         "features": FEATURES,
     }
-    bundle = ModelBundle(full_models["is_win"], full_models["is_top3"], full_cats, meta)
+    bundle = ModelBundle(full_models["is_win"], full_models["is_top3"], full_cats, meta, full_rank)
     if save:
         bundle.save(model_dir(cfg) / f"model-{version}.pkl")
     return bundle, metrics
@@ -479,7 +587,7 @@ def load_current(cfg: dict | None = None) -> ModelBundle | None:
 
 
 def walk_forward(feat: pd.DataFrame, cfg: dict, start: str, end: str | None = None,
-                 step_months: int = 1) -> pd.DataFrame:
+                 step_months: int = 1, with_rank: bool = False) -> pd.DataFrame:
     """バックテスト用：期間を区切って「その時点より前のデータだけで学習→次の期間を予測」を繰り返す。"""
     feat = feat[feat["_obs"] == 1]
     s = pd.Timestamp(start)
@@ -490,8 +598,10 @@ def walk_forward(feat: pd.DataFrame, cfg: dict, start: str, end: str | None = No
         tr = feat[feat["date"] < s]
         te = feat[(feat["date"] >= s) & (feat["date"] < nxt) & (feat["date"] <= e)]
         if len(te) and tr["race_id"].nunique() >= 50:
-            models, cats, _ = fit_models(tr, cfg, n_estimators=cfg["model"].get("walk_forward_trees", 300))
-            p = ModelBundle(models["is_win"], models["is_top3"], cats, {}).predict(te)
+            n = cfg["model"].get("walk_forward_trees", 300)
+            models, cats, _ = fit_models(tr, cfg, n_estimators=n)
+            rank_m = fit_ranker(tr, cfg, cats, n_estimators=n)[0] if with_rank else None
+            p = ModelBundle(models["is_win"], models["is_top3"], cats, {}, rank_m).predict(te)
             outs.append(p)
             log.info("walk-forward %s: 学習 %d レース → 予測 %d レース", s.date(),
                      tr["race_id"].nunique(), te["race_id"].nunique())
