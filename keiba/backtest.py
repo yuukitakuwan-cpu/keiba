@@ -42,15 +42,31 @@ DEFAULT_STRATEGIES = [
 ]
 
 
-def load_market(engine, race_ids: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """確定オッズと払戻を読み込む。"""
-    if not race_ids:
-        return pd.DataFrame(), pd.DataFrame()
-    odds = db.read_sql(engine, "SELECT race_id, bet_type, combination, odds, odds_max FROM odds "
-                               "WHERE status='result'")
-    pays = db.read_sql(engine, "SELECT race_id, bet_type, combination, payout FROM payouts")
-    s = set(race_ids)
-    return odds[odds["race_id"].isin(s)], pays[pays["race_id"].isin(s)]
+MARKET_BET_TYPES = ("単勝", "複勝", "馬連", "ワイド", "三連複")
+
+
+def load_market(engine, race_ids: list[str],
+                bet_types: tuple[str, ...] = MARKET_BET_TYPES) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """確定オッズと払戻を、指定したレース・券種の分だけ読み込む。
+
+    全件を読んでから絞ると、組み合わせオッズ（馬単・三連単など）が数千万行あってメモリが足りなくなる。
+    """
+    ids = sorted({str(r) for r in race_ids if r})
+    if not ids:
+        return pd.DataFrame(columns=["race_id", "bet_type", "combination", "odds", "odds_max"]), \
+            pd.DataFrame(columns=["race_id", "bet_type", "combination", "payout"])
+    bt = {f"b{i}": b for i, b in enumerate(bet_types)}
+    bt_in = ",".join(f":{k}" for k in bt)
+    odds, pays = [], []
+    for i in range(0, len(ids), 500):
+        chunk = {f"r{j}": r for j, r in enumerate(ids[i:i + 500])}
+        r_in = ",".join(f":{k}" for k in chunk)
+        odds.append(db.read_sql(engine, "SELECT race_id, bet_type, combination, odds, odds_max FROM odds "
+                                        f"WHERE status='result' AND race_id IN ({r_in}) AND bet_type IN ({bt_in})",
+                                {**chunk, **bt}))
+        pays.append(db.read_sql(engine, "SELECT race_id, bet_type, combination, payout FROM payouts "
+                                        f"WHERE race_id IN ({r_in})", chunk))
+    return pd.concat(odds, ignore_index=True), pd.concat(pays, ignore_index=True)
 
 
 def run_backtest(pred: pd.DataFrame, entries: pd.DataFrame, odds: pd.DataFrame,

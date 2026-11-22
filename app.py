@@ -68,6 +68,36 @@ html, body, [class*="css"] {font-size: 16px;}
 .bets > div {display:flex; align-items:baseline; gap:.3rem; padding:.3rem 0;
              border-bottom:1px solid rgba(137,135,129,.2);}
 .bets .amt {margin-left:auto; font-weight:700; font-variant-numeric:tabular-nums;}
+/* 馬券風の買い目（結果つき） */
+.tk {position:relative; display:flex; align-items:stretch; min-height:6.3rem; margin:.45rem 0; border-radius:.35rem; overflow:hidden;
+     background:#fbfaf3; color:#1d1c1a; border:1px solid #cfcab8; box-shadow:0 1px 2px rgba(0,0,0,.08);}
+.tk-l {flex:0 0 5.2rem; padding:.35rem .45rem; border-right:1px dashed #bdb7a2; line-height:1.25; min-width:0;}
+.tk-date {font-size:.7rem; white-space:nowrap;}
+.tk-venue {font-size:1.15rem; font-weight:800; letter-spacing:.1em;}
+.tk-r {font-size:.8rem;}
+.tk-r b {display:inline-block; background:#1d1c1a; color:#fbfaf3; padding:0 .35rem; margin-right:.2rem;
+         font-size:1rem; border-radius:.15rem;}
+.tk-name {font-size:.72rem; margin-top:.2rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+.tk-type {flex:0 0 1.9rem; display:flex; align-items:center; justify-content:center; writing-mode:vertical-rl;
+          font-size:.98rem; font-weight:800; letter-spacing:.15em; border-right:1px solid #cfcab8; background:#f1eedf;}
+.tk-c {flex:1; padding:.3rem .45rem; min-width:0;}
+.tk-row {display:flex; align-items:center; flex-wrap:wrap; gap:.1rem .35rem; padding:.12rem 0;}
+.tk-combo {display:flex; flex-wrap:wrap; align-items:center; gap:.1rem; font-weight:700;}
+.tk-box {display:inline-block; min-width:1.3rem; text-align:center; border:1.5px solid #1d1c1a; border-radius:.15rem;
+         font-size:.95rem; line-height:1.4; padding:0 .12rem; background:#fff;}
+.tk-amt {margin-left:auto; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap;}
+.tk-row.hit .tk-box {background:#fde3df; border-color:#c8281e; color:#c8281e;}
+.tk-row.hit .tk-amt::after {content:" 的中"; color:#c8281e;}
+.tk-foot {font-size:.78rem; border-top:1px dotted #bdb7a2; margin-top:.2rem; padding-top:.15rem; display:flex; flex-wrap:wrap; gap:0 .6rem; white-space:nowrap;}
+.tk-foot .pay {margin-left:auto; font-weight:800;}
+.tk-stamp {position:absolute; left:1.6rem; bottom:.15rem; transform:rotate(-12deg); pointer-events:none;
+           border:3px double; border-radius:.4rem; padding:0 .35rem; font-size:.95rem; font-weight:900;
+           letter-spacing:.1em; opacity:.9; background:rgba(251,250,243,.75);}
+.tk.hit .tk-stamp {color:#c8281e; border-color:#c8281e;}
+.tk.miss .tk-stamp {color:#7d7a72; border-color:#7d7a72;}
+.res-line {font-size:.9rem; margin:.2rem 0;}
+.res-line b {display:inline-block; min-width:1.6rem; text-align:center; border-radius:.2rem; padding:0 .25rem;
+             background:rgba(137,135,129,.18); margin-right:.15rem;}
 @media (max-width: 640px) {
   html, body, [class*="css"] {font-size: 15px;}
   .block-container {padding-left: .6rem; padding-right: .6rem;}
@@ -138,7 +168,7 @@ def predictor():
     return Predictor(CFG)
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=600)
 def db_status() -> dict:
     c = db.read_sql(ENGINE, """
         SELECT (SELECT COUNT(*) FROM races) AS races, (SELECT COUNT(*) FROM entries) AS entries,
@@ -148,6 +178,107 @@ def db_status() -> dict:
                (SELECT COUNT(DISTINCT race_id) FROM odds WHERE status='result') AS odds_races
     """).iloc[0]
     return {k: c[k] for k in c.index}
+
+
+@st.cache_data(ttl=300)
+def race_results(race_ids: tuple) -> dict:
+    """確定した着順と払戻。{race_id: {"pos": {馬番: 着順}, "pay": DataFrame}}（結果がまだのレースは含めない）"""
+    ids = [str(r) for r in race_ids if r and str(r).isalnum()]
+    if not ids:
+        return {}
+    ph = ",".join(f"'{r}'" for r in ids)
+    ent = db.read_sql(ENGINE, f"SELECT race_id, horse_no, finish_pos FROM entries WHERE race_id IN ({ph})")
+    pay = db.read_sql(ENGINE, f"SELECT race_id, bet_type, combination, payout FROM payouts WHERE race_id IN ({ph})")
+    out = {}
+    for rid, g in ent.groupby("race_id"):
+        if g["finish_pos"].notna().any():
+            out[rid] = {"pos": {int(h): (None if pd.isna(f) else int(f)) for h, f in zip(g["horse_no"], g["finish_pos"])},
+                        "pay": pay[pay["race_id"] == rid]}
+    return out
+
+
+def _combo_html(bet_type: str, combo: str) -> str:
+    sep = "→" if bet_type in ("馬単", "三連単") else "-"
+    return '<span class="tk-combo">' + sep.join(f'<span class="tk-box">{x}</span>' for x in str(combo).split("-")) + "</span>"
+
+
+def ticket_html(race: dict, bets: list, result: dict | None) -> str:
+    """勝負馬券を券種ごとに馬券風のカードにする。結果があれば的中・ハズレと払戻を付ける。"""
+    pay = {}
+    if result is not None:
+        pr = result["pay"]
+        pay = {(b, c): p for b, c, p in zip(pr["bet_type"], pr["combination"], pr["payout"])}
+    d = str(race.get("date") or "")[:10]
+    try:
+        dd = dt.date.fromisoformat(d)
+        d = f"{dd.year}.{dd.month}.{dd.day}"
+    except ValueError:
+        pass
+    left = (f'<div class="tk-l"><div class="tk-date">{d}</div><div class="tk-venue">{race.get("venue") or ""}</div>'
+            f'<div class="tk-r"><b>{race.get("race_no") or ""}</b>レース</div>'
+            f'<div class="tk-name">{race.get("race_name") or ""}</div></div>')
+    by_type: dict = {}
+    for b in bets:
+        by_type.setdefault(b["券種"], []).append(b)
+    html = []
+    for bt, bs in by_type.items():
+        rows, total, back = [], 0, 0.0
+        for b in bs:
+            amt = int(b.get("金額") or 0)
+            got = pay.get((bt, str(b["買い目"])), 0) * amt / 100
+            total, back = total + amt, back + got
+            rows.append(f'<div class="tk-row{" hit" if got > 0 else ""}">{_combo_html(bt, b["買い目"])}'
+                        f'<span class="tk-amt">{amt:,}円</span></div>')
+        if result is None:
+            state, stamp, paytxt = "", "", '<span class="pay">結果待ち</span>'
+        elif back > 0:
+            state, stamp = " hit", '<div class="tk-stamp">的中</div>'
+            paytxt = f'<span class="pay" style="color:#c8281e">払戻 {back:,.0f}円</span>'
+        else:
+            state, stamp, paytxt = " miss", '<div class="tk-stamp">ハズレ</div>', '<span class="pay">払戻 0円</span>'
+        html.append(f'<div class="tk{state}">{left}<div class="tk-type">{bt}</div><div class="tk-c">{"".join(rows)}'
+                    f'<div class="tk-foot"><span>合計 {total:,}円</span>{paytxt}</div></div>{stamp}</div>')
+    return "".join(html)
+
+
+def compare_table(horses: pd.DataFrame, result: dict) -> pd.DataFrame:
+    """予想着順と実際の着順を並べた表（予想着順が無い古い予想は推定勝率の順）。"""
+    h = horses.copy()
+    if "予想着順" not in h:
+        h = h.sort_values("推定勝率", ascending=False)
+        h["予想着順"] = range(1, len(h) + 1)
+    act = h["馬番"].map(lambda n: result["pos"].get(int(n)))
+    h["実際の着順"] = pd.array(act, dtype="Int64")
+    h["ずれ"] = h["実際の着順"] - pd.array(h["予想着順"], dtype="Int64")
+    keep = [c for c in ("予想着順", "実際の着順", "ずれ", "印", "馬番", "馬名", "単勝オッズ", "人気") if c in h]
+    return h.sort_values("予想着順")[keep].reset_index(drop=True)
+
+
+def result_line(result: dict, horses: pd.DataFrame) -> str:
+    """「結果 1着 8◎ 2着 5 3着 7○」と、予想との順位相関。"""
+    marks = dict(zip(horses["馬番"].astype(int), horses["印"])) if "印" in horses else {}
+    top = sorted((f, n) for n, f in result["pos"].items() if f and f <= 3)
+    parts = [f'{f}着 <b>{n}</b>{marks.get(n) or ""}' for f, n in top]
+    t = compare_table(horses, result).dropna(subset=["実際の着順"])
+    rho = ""
+    if len(t) >= 4:
+        r = t["予想着順"].astype(float).rank().corr(t["実際の着順"].astype(float).rank())
+        rho = f'　<span class="kpi-note">予想との順位相関 {r:.2f}</span>'
+    return f'<div class="res-line">結果　{"　".join(parts)}{rho}</div>'
+
+
+@st.cache_data(ttl=3600, show_spinner="バックテストのデータを読み込んでいます…", max_entries=2)
+def backtest_inputs(path: str, mtime: float):
+    """成績タブ用：walk-forward の予測・出走表・確定オッズ・払戻（予測ファイルが変わるまで使い回す）。"""
+    from keiba.backtest import load_market
+    pred = pd.read_csv(path, dtype={"race_id": str, "horse_id": str})
+    ids = list(pred["race_id"].unique())
+    ent = db.read_sql(ENGINE, "SELECT e.race_id, e.horse_no, r.date, e.odds_win, e.popularity FROM entries e "
+                              "JOIN races r ON r.race_id=e.race_id")
+    ent = ent[ent["race_id"].isin(set(ids))]
+    ent["date"] = pd.to_datetime(ent["date"])
+    odds, pays = load_market(ENGINE, ids)
+    return pred, ent, odds, pays
 
 
 def model_meta() -> dict | None:
@@ -261,6 +392,7 @@ with tab_today:
                 st.info("該当するレースがありません。")
         shown.sort(key=lambda r: (r["race"].get("start_time") or "99:99", r["race"].get("venue") or ""))
 
+        results = race_results(tuple(r["race"].get("race_id") for r in shown))
         cols = st.columns(3)
         for i, r in enumerate(shown):
             race = r["race"]
@@ -279,15 +411,22 @@ with tab_today:
                     odds = f'{h["単勝オッズ"]:.1f}倍' if h.get("単勝オッズ") else "オッズなし"
                     lines.append(f'<b>{h["印"]}</b>{int(h["馬番"])} {h.get("馬名") or ""}'
                                  f'　<span class="kpi-note">勝率{(h.get("推定勝率") or 0):.0%}・{odds}</span>')
+                res = results.get(race.get("race_id"))
+                if res is not None:
+                    lines = [ln + f'　→ <b style="width:auto">{res["pos"].get(int(h["馬番"])) or "-"}着</b>'
+                             for ln, h in zip(lines, marks)]
                 st.markdown(f'<div class="marks">{"<br>".join(lines)}</div>', unsafe_allow_html=True)
+                if res is not None:
+                    st.markdown(result_line(res, pd.DataFrame(r["horses"])), unsafe_allow_html=True)
                 if r["decision"] == "購入候補あり":
-                    st.markdown(f"**{r['n_bets']}点・{r['total']:,}円**（期待値 {r['avg_ev']}）")
-                    st.markdown('<div class="bets">' + "".join(
-                        f'<div><b>{b["券種"]}</b> {b["買い目"]}<span class="kpi-note">　{b["オッズ"]:.1f}倍・'
-                        f'期待値 {b["期待値"]:.2f}</span><span class="amt">{int(b["金額"]):,}円</span></div>'
-                        for b in r["bets"]) + "</div>", unsafe_allow_html=True)
+                    st.markdown(f"**勝負馬券 {r['n_bets']}点・{r['total']:,}円**（期待値 {r['avg_ev']}）")
+                    st.markdown(ticket_html(race, r["bets"], res), unsafe_allow_html=True)
                 elif r.get("reason"):
                     st.caption(r["reason"])
+                if res is not None:
+                    with st.expander("予想着順と実際の着順"):
+                        st.dataframe(compare_table(pd.DataFrame(r["horses"]), res), hide_index=True,
+                                     use_container_width=True)
                 with st.expander("各馬・根拠"):
                     hs = pd.DataFrame(r["horses"])
                     keep = [c for c in ("予想着順", "印", "馬番", "馬名", "騎手", "推定勝率", "単勝オッズ", "人気") if c in hs]
@@ -330,8 +469,12 @@ with tab_race:
                 f'<div class="rc-sub">{r["date"]}｜{r["surface"]}{r["distance"]}m {r.get("direction") or ""}'
                 f'{r.get("inout") or ""}｜{r.get("class_code") or ""}｜{r.get("field_size")}頭｜'
                 f'馬場 {r.get("track_condition") or "未発表"}｜オッズ：{p.odds_status}</div>', unsafe_allow_html=True)
+            res = race_results((r.get("race_id"),)).get(r.get("race_id"))
+            if res is not None:
+                st.markdown(result_line(res, p.table), unsafe_allow_html=True)
             if s_["判断"] == "購入候補あり":
-                st.markdown(f"### {s_['点数']}点・合計 {s_['合計金額']:,} 円（平均期待値 {s_['平均期待値']}）")
+                st.markdown(f"### 勝負馬券 {s_['点数']}点・合計 {s_['合計金額']:,} 円（平均期待値 {s_['平均期待値']}）")
+                st.markdown(ticket_html(r, p.bets.to_dict("records"), res), unsafe_allow_html=True)
                 st.dataframe(pct_cols(p.bets, ["推定確率"]).drop(columns=["ケリー"]), hide_index=True,
                              use_container_width=True, column_config={
                                  "推定確率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f"),
@@ -341,6 +484,9 @@ with tab_race:
             for n in p.notes:
                 st.warning(n, icon="⚠️")
 
+        if res is not None:
+            st.markdown("#### 予想着順と実際の着順")
+            st.dataframe(compare_table(p.table, res), hide_index=True, use_container_width=True)
         st.markdown("#### 各馬の評価")
         tb = p.table.copy()
         st.dataframe(tb.drop(columns=["推定複勝率", "買い目用勝率"], errors="ignore"), hide_index=True,
@@ -373,17 +519,14 @@ with tab_race:
 
 # ======================================================================= 成績と目標
 with tab_goal:
-    from keiba.backtest import DEFAULT_STRATEGIES, Strategy, compare, equity_curve, load_market, run_backtest
+    from keiba.backtest import DEFAULT_STRATEGIES, Strategy, compare, equity_curve, run_backtest
     wf_path = resolve_path(CFG, "data/backtest/walk_forward_predictions.csv")
     st.caption(f"目標：回収率 {TARGET_ROI:.0%}。一日ごとの回収率は大きくぶれるので、月単位の平均と"
                "95%信頼区間（ぶれ幅）で判断します。買う判断には確定オッズを使うため、実際より良く見える可能性があります。")
     if not wf_path.exists():
         st.info("まだバックテストの予測がありません。下の『予測を作り直す』で作ってください。")
     else:
-        pred = pd.read_csv(wf_path, dtype={"race_id": str, "horse_id": str})
-        ent = db.read_sql(ENGINE, "SELECT e.race_id, e.horse_no, r.date, e.odds_win, e.popularity FROM entries e "
-                                  "JOIN races r ON r.race_id=e.race_id")
-        ent["date"] = pd.to_datetime(ent["date"])
+        pred, ent, odds, pays = backtest_inputs(str(wf_path), wf_path.stat().st_mtime)
         names = [s.name for s in DEFAULT_STRATEGIES]
         g1, g2 = st.columns([3, 2])
         main = g1.selectbox("評価する買い方", names, index=len(names) - 1)
@@ -402,7 +545,6 @@ with tab_goal:
             chosen = st.multiselect("比べる買い方", names, default=names[:2])
         custom = Strategy(f"自分：{btype} 期待値{mev}以上 確率{mpr:.0%}以上", "ev", (btype,), mev, mpr)
         strategies = [s for s in DEFAULT_STRATEGIES if s.name in set(chosen) | {main}] + [custom]
-        odds, pays = load_market(ENGINE, list(pred["race_id"].unique()))
         res = run_backtest(pred, ent, odds, pays, strategies, alpha=alpha)
         bets = res[main]
 
