@@ -80,3 +80,22 @@ def test_past_window_matches_rolling():
         old_max = g.transform(lambda s: s.shift(1).rolling(k, min_periods=1).max())
         np.testing.assert_allclose(past_window(g, k, "mean"), old_mean, rtol=1e-9, atol=1e-12)
         np.testing.assert_allclose(past_window(g, k, "max"), old_max, rtol=1e-9, atol=1e-12)
+
+
+def test_add_market_features_and_bets():
+    from keiba.betting import market_win_bets
+    from keiba.model import add_market_features
+    df = pd.DataFrame({"race_id": ["a"] * 3 + ["b"] * 2, "horse_no": [1, 2, 3, 1, 2],
+                       "odds_win": [2.0, 4.0, None, 1.5, 3.0], "popularity": [np.nan] * 5,
+                       "field_size": [3, 3, 3, 2, 2]})
+    d = add_market_features(df)
+    # オッズの無い馬は NaN、人気はオッズ順で補う
+    assert np.isnan(d.loc[2, "mkt_p"])
+    assert d.loc[0, "mkt_p"] == 0.5 / 0.75
+    assert list(d["popularity"].iloc[:2]) == [1, 2]
+    assert abs(d.loc[3, "mkt_p"] + d.loc[4, "mkt_p"] - 1) < 1e-9
+    # 期待値 1.2 以上・オッズ20倍以下・勝率5%以上だけ同額で買う
+    b = market_win_bets([1, 2, 3, 4], [0.5, 0.35, 0.04, 0.1], [2.0, 4.0, 40.0, 25.0], min_ev=1.2, max_odds=20)
+    assert list(b["買い目"]) == ["2"]
+    assert int(b["金額"].iloc[0]) == 100
+    assert market_win_bets([], [], []).empty

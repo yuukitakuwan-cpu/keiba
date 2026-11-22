@@ -299,8 +299,15 @@ def prediction_files() -> dict[str, Path]:
 # ======================================================================= サイドバー（状態表示）
 with st.sidebar:
     st.markdown("## 🏇 競馬予想")
-    budget = st.number_input("1レースの予算（円）", 1000, 1_000_000, 10000, step=1000,
-                             help="買い目の金額は 1/4 ケリーで配分します。1レースで使うのは最大で予算の半分です。")
+    if CFG.get("betting", {}).get("strategy", "market_win") == "market_win":
+        _mw = CFG.get("betting", {}).get("market_win", {}) or {}
+        budget = 10000
+        st.caption(f"買い方：オッズ入りモデルで、単勝の期待値 {_mw.get('min_ev', 1.2)} 以上・"
+                   f"オッズ {_mw.get('max_odds', 20)} 倍以下の馬を {_mw.get('stake', 100)} 円ずつ"
+                   "（config.yaml の betting で変更）")
+    else:
+        budget = st.number_input("1レースの予算（円）", 1000, 1_000_000, 10000, step=1000,
+                                 help="買い目の金額は 1/4 ケリーで配分します。1レースで使うのは最大で予算の半分です。")
 
     st.markdown("#### モデルの調子")
     meta = model_meta()
@@ -497,7 +504,7 @@ with tab_race:
                          "期待値(単)": st.column_config.NumberColumn(format="%.2f",
                                                                   help="1.0 を超えると理論上プラス"),
                          "根拠": st.column_config.TextColumn(width="large")})
-        st.caption("推定勝率はモデルの予想（バーの長さ）。期待値は、モデルと単勝オッズを合成した勝率×オッズ。")
+        st.caption("推定勝率はモデルの予想（バーの長さ）。期待値は、オッズ入りモデルの勝率（買い目用勝率）×オッズ。")
 
         pc = p.pace
         with st.expander(f"展開予想：{pc['ペース']}ペース", expanded=False):

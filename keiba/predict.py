@@ -18,13 +18,13 @@ import numpy as np
 import pandas as pd
 
 from . import db
-from .betting import BetConfig, allocate, candidates, combo_probs, odds_from_rows
+from .betting import BetConfig, allocate, candidates, combo_probs, market_win_bets, odds_from_rows
 from .collect import Collector
 from .config import load_config
 from .constants import CLASS_RANK, VENUE_CODE_BY_NAME, VENUES
 from .features import add_derived, load_base, load_raw
 from .extra_features import add_training_features, load_trainings
-from .model import ModelBundle, blend_with_market, build_features, load_current, order_score
+from .model import ModelBundle, blend_with_market, build_features, load_current, market_win_rule, order_score
 from .stats import summarize, upset_rate
 
 log = logging.getLogger(__name__)
@@ -108,7 +108,7 @@ class Predictor:
     @property
     def history(self) -> pd.DataFrame:
         if self._history is None:
-            h = load_base(self.engine, with_payouts=True)
+            h = load_base(self.engine, start=self.history_since, with_payouts=True)
             self._history = h[h["surface"] != "障害"]
         return self._history
 
@@ -136,9 +136,20 @@ class Predictor:
         return float(self.model.meta.get("market_alpha", 0.5))
 
     @property
+    def history_since(self) -> str | None:
+        """予想のときに読む過去データの開始日。2000年からの全データだと1レース数分かかるため絞る。
+        今走る馬の戦績はこの期間に収まる（騎手・血統の累計成績だけ少し短くなる）。"""
+        return (self.cfg.get("predict", {}) or {}).get("history_since", "2012-01-01")
+
+    @property
+    def strategy(self) -> str:
+        """買い目の決め方：market_win（オッズ入りモデルで単勝）/ kelly（全券種を1/4ケリーで配分）。"""
+        return str(self.cfg.get("betting", {}).get("strategy", "market_win"))
+
+    @property
     def raw(self) -> pd.DataFrame:
         if self._raw is None:
-            r = load_raw(self.engine)
+            r = load_raw(self.engine, start=self.history_since)
             self._raw = r[r["surface"] != "障害"]
         return self._raw
 
@@ -157,8 +168,11 @@ class Predictor:
         allrows = pd.concat([hist, targets], ignore_index=True)
         allrows["_obs"] = allrows["_obs"].astype(int)
         feat = build_features(add_derived(allrows))
-        feat = add_training_features(feat, load_trainings(self.engine))
         tgt = feat[feat["race_id"].isin(target_ids)].copy()
+        del feat
+        # 調教は予想するレースの分だけ（直近60日あれば足りる。全期間だと数分かかる）
+        since = (tgt["date"].min() - pd.Timedelta(days=70)).strftime("%Y-%m-%d")
+        tgt = add_training_features(tgt, load_trainings(self.engine, start=since))
         pred = self.model.predict(tgt)
         tgt["p_win"] = pred["p_win"].to_numpy()
         tgt["p_top3"] = pred["p_top3"].to_numpy()
@@ -216,17 +230,34 @@ class Predictor:
             rows["p_win_bet"] = blend_with_market(rows, "p_win", "odds_win", self.alpha).to_numpy()
         else:
             rows["p_win_bet"] = rows["p_win"]
+        # オッズ入りモデル：全馬にオッズがあるときだけ使い、買い目用の勝率をこちらに置き換える
+        use_mkt = self.strategy == "market_win" and self.model.has_market_model and bool(win_odds)
+        if use_mkt:
+            pm = self.model.predict_market(rows)
+            use_mkt = bool(pm.notna().all())
+            if use_mkt:
+                rows["p_win_bet"] = pm.to_numpy()
+            else:
+                notes.append("オッズが出ていない馬がいるため、オッズ入りモデルの買い目は出していません。")
         pace = self.pace_forecast(rows, race)
         table = self.horse_table(rows, race)
         lam = self.cfg.get("betting", {}).get("harville_lambda")
         probs = combo_probs(rows[["horse_no", "p_win_bet", "p_top3"]].rename(columns={"p_win_bet": "p_win"}),
                             tuple(lam) if lam else None)
         bc = BetConfig.from_cfg(self.cfg)
-        cands = candidates(probs, mk, bc) if mk else candidates(probs, {}, bc)
-        bets = allocate(cands, budget, bc)
+        if self.strategy == "market_win":
+            rule = market_win_rule(self.cfg)
+            bets = (market_win_bets(rows["horse_no"], rows["p_win_bet"], rows["odds_win"], **rule) if use_mkt
+                    else market_win_bets([], [], []))
+            reason = ("単勝の期待値が %.1f 以上（オッズ %g 倍以下）の馬がいません" % (rule["min_ev"], rule["max_odds"])
+                      if use_mkt else "オッズ入りモデルが使えない（オッズ未発表・モデル未学習）ため判断できません")
+        else:
+            cands = candidates(probs, mk, bc) if mk else candidates(probs, {}, bc)
+            bets = allocate(cands, budget, bc)
+            reason = ("期待値が基準（%.2f）を超える買い目がありません" % bc.min_ev
+                      if mk else "使えるオッズが無いため判断できません")
         if bets.empty:
-            summary = {"判断": "見送り推奨", "理由": "期待値が基準（%.2f）を超える買い目がありません" % bc.min_ev
-                       if mk else "使えるオッズが無いため判断できません"}
+            summary = {"判断": "見送り推奨", "理由": reason}
         else:
             ev = (bets["期待値"] * bets["金額"]).sum() / bets["金額"].sum()
             summary = {"判断": "購入候補あり", "合計金額": int(bets["金額"].sum()), "点数": int(len(bets)),
@@ -499,7 +530,7 @@ def format_text(p: RacePrediction) -> str:
         odds = "" if pd.isna(x["単勝オッズ"]) else f"{x['単勝オッズ']:.1f}倍"
         L.append(f"  {x['印'] or '  '} {int(x['馬番']):>2} {x['馬名']:<10} 勝率{x['推定勝率']:6.1%} "
                  f"複勝率{x['推定複勝率']:6.1%} {odds:>7}  {x['根拠']}")
-    L.append("  （推定勝率＝モデルの予想。買い目の期待値は、モデルと単勝オッズを合成した『買い目用勝率』で計算）")
+    L.append("  （推定勝率＝モデルの予想。買い目の期待値は『買い目用勝率』（オッズ入りモデルの勝率）で計算）")
     L.append("\n【3. 買い目（回収率重視）】")
     s = p.bet_summary
     L.append(f"  {s['判断']}" + (f"：{s['理由']}" if "理由" in s else

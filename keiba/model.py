@@ -53,6 +53,28 @@ FEATURES = [
     "n_front_runners", "rel_h_top3_rate", "rel_j_top3_rate",
 ] + SPEED_FEATURES + TRAINING_FEATURES
 
+# オッズ入りモデル（買い目用）だけが使う、単勝オッズから作る特徴量。
+# 市場の評価をそのまま入れて「市場が見誤りやすい馬」を学ばせる。
+MARKET_FEATURES = ["mkt_p", "log_odds", "popularity", "pop_ratio", "mkt_overround"]
+
+
+def add_market_features(df: pd.DataFrame) -> pd.DataFrame:
+    """単勝オッズから市場の勝率・人気などの列を足す（オッズが無い馬は NaN）。"""
+    d = df.copy()
+    o = pd.to_numeric(d["odds_win"], errors="coerce")
+    o = o.where(o > 0)
+    inv = 1 / o
+    total = inv.groupby(d["race_id"]).transform("sum")
+    d["mkt_p"] = inv / total
+    d["log_odds"] = np.log(o)
+    d["mkt_overround"] = total
+    pop = pd.to_numeric(d["popularity"], errors="coerce") if "popularity" in d else None
+    if pop is None or pop.isna().all():
+        pop = o.groupby(d["race_id"]).rank(method="min")
+    d["popularity"] = pop
+    d["pop_ratio"] = pop / pd.to_numeric(d["field_size"], errors="coerce")
+    return d
+
 
 # ------------------------------------------------------------------ 特徴量
 def _prior_rate(df: pd.DataFrame, keys: list[str], name: str, prior_n: float = 20.0,
@@ -287,12 +309,26 @@ def fit_alpha(pred: pd.DataFrame, truth: pd.DataFrame) -> tuple[float, float]:
 
 
 class ModelBundle:
-    def __init__(self, win_model, top3_model, categories, meta, rank_model=None):
+    def __init__(self, win_model, top3_model, categories, meta, rank_model=None, market_model=None):
         self.win_model = win_model
         self.top3_model = top3_model
         self.categories = categories
         self.meta = meta
         self.rank_model = rank_model  # 着順を学習したランキングモデル（無ければ勝率で並べる）
+        self.market_model = market_model  # オッズ入りの勝率モデル（買い目用。無ければ使わない）
+
+    @property
+    def has_market_model(self) -> bool:
+        return getattr(self, "market_model", None) is not None
+
+    def predict_market(self, feat: pd.DataFrame) -> pd.Series:
+        """オッズ入りモデルの勝率（1レースの合計が1）。オッズが欠けている馬がいるレースは NaN。"""
+        d = add_market_features(feat)
+        X, _ = _to_matrix(d, self.categories, FEATURES + MARKET_FEATURES)
+        p = pd.Series(self.market_model.predict_proba(X)[:, 1], index=feat.index)
+        p = p / p.groupby(feat["race_id"]).transform("sum")
+        complete = d["mkt_p"].notna().groupby(feat["race_id"]).transform("all")
+        return p.where(complete)
 
     @property
     def features(self) -> list[str]:
@@ -353,6 +389,28 @@ def fit_models(train: pd.DataFrame, cfg: dict, n_estimators: int | None = None,
         models[target] = m
         best[target] = int(m.best_iteration_ or params["n_estimators"]) if kw else params["n_estimators"]
     return models, cats, best
+
+
+def fit_market_model(train: pd.DataFrame, cfg: dict, cats: dict, valid: pd.DataFrame | None = None,
+                     n_estimators: int | None = None):
+    """オッズ入りの勝率モデル。オッズのある馬だけで学習する。返り値は (モデル, 木の数)。"""
+    params = _lgb_params(cfg)
+    if n_estimators:
+        params["n_estimators"] = n_estimators
+    cols = FEATURES + MARKET_FEATURES
+    tr = add_market_features(train)
+    tr = tr[tr["mkt_p"].notna()]
+    X, _ = _to_matrix(tr, cats, cols)
+    m = lgb.LGBMClassifier(**params)
+    kw = {}
+    if valid is not None and len(valid):
+        va = add_market_features(valid)
+        va = va[va["mkt_p"].notna()]
+        if len(va):
+            Xv, _ = _to_matrix(va, cats, cols)
+            kw = dict(eval_set=[(Xv, va["is_win"])], callbacks=[lgb.early_stopping(50, verbose=False)])
+    m.fit(X, tr["is_win"], **kw)
+    return m, (int(m.best_iteration_ or params["n_estimators"]) if kw else params["n_estimators"])
 
 
 def _rank_labels(pos: pd.Series, kind: str) -> tuple[np.ndarray, list[int]]:
@@ -503,6 +561,33 @@ def adjust_valid_from(feat: pd.DataFrame, vf: pd.Timestamp, min_train_races: int
     return new
 
 
+def market_win_rule(cfg: dict) -> dict:
+    """オッズ入りモデルで単勝を買う条件（config の betting.market_win）。"""
+    r = (cfg.get("betting", {}) or {}).get("market_win", {}) or {}
+    return {"min_ev": float(r.get("min_ev", 1.2)), "max_odds": float(r.get("max_odds", 20)),
+            "min_prob": float(r.get("min_prob", 0.05)), "stake": int(r.get("stake", 100))}
+
+
+def evaluate_market_model(bundle: ModelBundle, va: pd.DataFrame, cfg: dict) -> dict:
+    """検証期間で、オッズ入りモデルの勝率の正確さ（市場と比較）と、単勝ルールの回収率を出す。"""
+    d = va[["race_id", "horse_no", "is_win", "odds_win"]].copy()
+    d["p"] = bundle.predict_market(va).to_numpy()
+    d = d.dropna(subset=["p", "odds_win"])
+    if d.empty or d["is_win"].nunique() < 2:
+        return {}
+    mp = market_probs(d)
+    rule = market_win_rule(cfg)
+    ev = d["p"] * d["odds_win"]
+    b = d[(ev >= rule["min_ev"]) & (d["odds_win"] <= rule["max_odds"]) & (d["p"] >= rule["min_prob"])]
+    return {
+        "races": int(d["race_id"].nunique()),
+        "logloss_win": float(log_loss(d["is_win"], d["p"].clip(1e-6, 1 - 1e-6), labels=[0, 1])),
+        "logloss_win_market": float(log_loss(d["is_win"], mp.clip(1e-6, 1 - 1e-6), labels=[0, 1])),
+        "bets": int(len(b)),
+        "roi": float((b["is_win"] * b["odds_win"]).sum() / len(b)) if len(b) else None,
+    }
+
+
 def train(engine=None, cfg: dict | None = None, valid_from: str | None = None,
           until: str | None = None, save: bool = True, feat: pd.DataFrame | None = None) -> tuple[ModelBundle, dict]:
     """時系列で分けて学習・検証し、最後に全期間で学習し直したモデルを返す。
@@ -541,12 +626,21 @@ def train(engine=None, cfg: dict | None = None, valid_from: str | None = None,
     alpha, ll_blend = fit_alpha(vpred, va)
     metrics["market_alpha"] = alpha
     metrics["logloss_win_blend"] = ll_blend
+    use_mkt = (cfg["model"].get("market_model", {}) or {}).get("enabled", True)
+    mkt_best = 0
+    if use_mkt:
+        mkt_m, mkt_best = fit_market_model(tr, cfg, cats, valid=va)
+        vb.market_model = mkt_m
+        metrics["market_model"] = evaluate_market_model(vb, va, cfg)
+        metrics["best_iteration"]["market"] = mkt_best
 
     # 本番用：全期間で学習し直す
     n_est = max(50, int(np.mean(list(best.values())) * 1.1))
     full_models, full_cats, _ = fit_models(feat, cfg, n_estimators=n_est)
     full_rank = (fit_ranker(feat, cfg, full_cats, n_estimators=max(50, int(rank_best * 1.1)))[0]
                  if use_rank else None)
+    full_mkt = (fit_market_model(feat, cfg, full_cats, n_estimators=max(50, int(mkt_best * 1.1)))[0]
+                if use_mkt else None)
     version = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     meta = {
         "version": version,
@@ -558,7 +652,7 @@ def train(engine=None, cfg: dict | None = None, valid_from: str | None = None,
         "metrics": metrics,
         "features": FEATURES,
     }
-    bundle = ModelBundle(full_models["is_win"], full_models["is_top3"], full_cats, meta, full_rank)
+    bundle = ModelBundle(full_models["is_win"], full_models["is_top3"], full_cats, meta, full_rank, full_mkt)
     if save:
         bundle.save(model_dir(cfg) / f"model-{version}.pkl")
     return bundle, metrics

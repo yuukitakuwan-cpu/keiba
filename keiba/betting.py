@@ -159,3 +159,22 @@ def settle(bets: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFrame:
     b = bets.copy()
     b["払戻"] = [pay.get((bt, cb), 0) * amt / 100 for bt, cb, amt in zip(b["券種"], b["買い目"], b["金額"])]
     return b
+
+
+def market_win_bets(horse_no, p_win, odds_win, min_ev: float = 1.2, max_odds: float = 20,
+                    min_prob: float = 0.05, stake: int = 100) -> pd.DataFrame:
+    """オッズ入りモデルの勝率で、単勝の期待値が min_ev 以上・オッズ max_odds 倍以下の馬を同額で買う。
+
+    2011〜2026年の walk-forward（毎年学び直し）で回収率が100%を超えた買い方。
+    ただし判断に確定オッズを使った結果なので、買う時点のオッズでは下がる可能性がある。
+    """
+    rows = []
+    for n, p, o in zip(horse_no, p_win, odds_win):
+        if p is None or o is None or pd.isna(p) or pd.isna(o) or o <= 1.0:
+            continue
+        ev = float(p) * float(o)
+        if ev >= min_ev and o <= max_odds and p >= min_prob:
+            rows.append({"券種": "単勝", "買い目": str(int(n)), "推定確率": float(p), "オッズ": float(o),
+                         "期待値": ev, "ケリー": kelly_fraction(float(p), float(o)), "金額": int(stake)})
+    df = pd.DataFrame(rows, columns=["券種", "買い目", "推定確率", "オッズ", "期待値", "ケリー", "金額"])
+    return df.sort_values("期待値", ascending=False).reset_index(drop=True)

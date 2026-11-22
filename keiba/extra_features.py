@@ -21,9 +21,11 @@ SPEED_FEATURES = ["h_speed_last", "h_speed_mean3", "h_speed_best5", "rel_speed_b
 
 
 # ------------------------------------------------------------------ 調教
-def load_trainings(engine) -> pd.DataFrame:
+def load_trainings(engine, start: str | None = None) -> pd.DataFrame:
+    """調教タイム。start を付けるとその日以降だけ（予想のときは直近だけ読めば足りる）。"""
     try:
-        t = db.read_sql(engine, "SELECT horse_id, date, kind, center, t4f, t1f FROM trainings")
+        sql = "SELECT horse_id, date, kind, center, t4f, t1f FROM trainings"
+        t = db.read_sql(engine, sql + " WHERE date >= :s", {"s": start}) if start else db.read_sql(engine, sql)
     except Exception:  # noqa: BLE001  （表がまだ無い古いDB）
         return pd.DataFrame(columns=["horse_id", "date", "kind", "center", "t4f", "t1f"])
     if t.empty:
