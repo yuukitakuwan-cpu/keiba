@@ -148,6 +148,37 @@ def cmd_jravan(a) -> None:
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
+def cmd_edge(a) -> None:
+    from pathlib import Path
+
+    from .config import load_config
+    from .edge import run_experiments
+    from .edge_features import EXPERIMENTS
+    cfg = load_config(a.config)
+    from .edge import combo_distortion
+    names = ["bias", "speed2", "trouble", "pace", "combo"] if a.exp == "all" else [x.strip() for x in a.exp.split(",")]
+    feats = [n for n in names if n != "combo"]
+    if feats:
+        out = run_experiments(feats, cfg, cache=Path(a.cache) if a.cache else None)
+        print(out[["実験", "LogLoss", "改善幅", "回収率", "購入数", "採否"]].to_string(index=False))
+    if "combo" in names:
+        c = combo_distortion(cfg)
+        print(c[["lam", "買い方", "点数", "回収率", "100%超えの年", "年数"]].to_string(index=False))
+
+
+def cmd_odds_snapshot(a) -> None:
+    from .config import load_config
+    from .odds_watch import snapshot_day
+    label = {"prev": "前日", "morning": "朝"}.get(a.label, a.label)
+    print(json.dumps(snapshot_day(a.date, label, load_config(a.config)), ensure_ascii=False))
+
+
+def cmd_odds_watch(a) -> None:
+    from .config import load_config
+    from .odds_watch import watch_day
+    print(json.dumps(watch_day(a.date, load_config(a.config)), ensure_ascii=False))
+
+
 def cmd_reparse(a) -> None:
     from .collect import Collector
     from .config import load_config
@@ -216,6 +247,21 @@ def main(argv=None) -> None:
     jv.add_argument("--spec", help="データ種別をカンマ区切りで（既定 RACE,DIFN,SLOP,WOOD）")
     jv.add_argument("--import-file", help="書き出し済みのファイルを取り込み直す（通信しない）")
     jv.set_defaults(func=cmd_jravan)
+
+    ed = sub.add_parser("edge", help="エッジ探索：特徴量を1つずつ足して効くか確かめる（2025年以降は封印）")
+    ed.add_argument("--exp", default="all", help="bias,speed2,trouble,pace,combo のカンマ区切り（既定 all）")
+    ed.add_argument("--cache", help="開発用の特徴量を保存・再利用するファイル（.pkl）")
+    ed.set_defaults(func=cmd_edge)
+
+    os_ = sub.add_parser("odds-snapshot", help="その日の全レースのオッズを保存する（前日の夜・当日の朝用）")
+    os_.add_argument("--date", help="開催日（省略時は今日。--label 前日 のときは明日）")
+    os_.add_argument("--label", default="朝", choices=["前日", "朝", "prev", "morning"],
+                     help="前日（=prev）/ 朝（=morning）")
+    os_.set_defaults(func=cmd_odds_snapshot)
+
+    ow = sub.add_parser("odds-watch", help="当日ずっと動き、各レースの発走30分前・10分前のオッズを保存する")
+    ow.add_argument("--date", help="開催日（省略時は今日）")
+    ow.set_defaults(func=cmd_odds_watch)
 
     rp = sub.add_parser("reparse", help="キャッシュ済みの結果ページを読み直す（通信しない）")
     rp.set_defaults(func=cmd_reparse)

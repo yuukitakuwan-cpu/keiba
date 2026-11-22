@@ -123,6 +123,21 @@ odds = Table(
     Column("fetched_at", DateTime),
 )
 
+# オッズの時系列（前日・当日朝・発走30分前・10分前）。数か月たまったら「オッズの動き」を特徴量として検証する
+odds_snapshots = Table(
+    "odds_snapshots", metadata,
+    Column("race_id", String(12), primary_key=True),
+    Column("bet_type", String(8), primary_key=True),
+    Column("combination", String(20), primary_key=True),
+    Column("label", String(8), primary_key=True, comment="前日 / 朝 / 30分前 / 10分前"),
+    Column("odds", Float), Column("odds_max", Float),
+    Column("popularity", Integer),
+    Column("status", String(8)),
+    Column("official_datetime", String(20)),
+    Column("start_time", String(5)),
+    Column("fetched_at", DateTime),
+)
+
 # 土日の朝に自動で出した予想（日曜の答え合わせに使う）
 predictions = Table(
     "predictions", metadata,
