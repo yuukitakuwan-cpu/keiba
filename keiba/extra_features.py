@@ -115,14 +115,20 @@ def add_speed_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _past_window(gcol, n: int, how: str) -> pd.Series:
+    """1つ前から n 走前までの平均・最大（欠損は無視）。model.past_window と同じ（循環 import を避けて複製）。"""
+    m = pd.concat([gcol.shift(k) for k in range(1, n + 1)], axis=1)
+    return m.mean(axis=1) if how == "mean" else m.max(axis=1)
+
+
 def add_horse_speed_history(df: pd.DataFrame) -> pd.DataFrame:
     """speed_fig から馬の過去の指数（1つ前までの出走）とレース内の相対値を作る。"""
     df = df.sort_values(["horse_id", "date", "race_id"])
     g = df.groupby("horse_id", sort=False)["speed_fig"]
     prev = g.shift(1)
     df["h_speed_last"] = prev
-    df["h_speed_mean3"] = g.transform(lambda s: s.shift(1).rolling(3, min_periods=1).mean())
-    df["h_speed_best5"] = g.transform(lambda s: s.shift(1).rolling(5, min_periods=1).max())
+    df["h_speed_mean3"] = _past_window(g, 3, "mean")
+    df["h_speed_best5"] = _past_window(g, 5, "max")
     df = df.sort_values(["date", "race_id", "horse_no"]).reset_index(drop=True)
     gr = df.groupby("race_id")["h_speed_best5"]
     df["rel_speed_best5"] = df["h_speed_best5"] - gr.transform("mean")

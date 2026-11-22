@@ -66,3 +66,17 @@ def test_order_score_blends_market_and_falls_back():
     assert s.iloc[2] > s.iloc[0]
     assert s.iloc[3] > s.iloc[4] > s.iloc[5]
     assert (order_score(d, market_weight=0) .iloc[:3].diff().dropna() < 0).all()
+
+
+def test_past_window_matches_rolling():
+    from keiba.model import past_window
+    rng = np.random.default_rng(0)
+    n = 3000
+    d = pd.DataFrame({"h": np.sort(rng.integers(0, 300, n)), "x": rng.normal(size=n)})
+    d.loc[rng.random(n) < 0.2, "x"] = np.nan
+    g = d.groupby("h", sort=False)["x"]
+    for k in (1, 3, 5):
+        old_mean = g.transform(lambda s: s.shift(1).rolling(k, min_periods=1).mean())
+        old_max = g.transform(lambda s: s.shift(1).rolling(k, min_periods=1).max())
+        np.testing.assert_allclose(past_window(g, k, "mean"), old_mean, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(past_window(g, k, "max"), old_max, rtol=1e-9, atol=1e-12)

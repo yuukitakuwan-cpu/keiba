@@ -94,6 +94,16 @@ def _prior_rate(df: pd.DataFrame, keys: list[str], name: str, prior_n: float = 2
     return res
 
 
+def past_window(gcol, n: int, how: str = "mean") -> pd.Series:
+    """馬ごとの「1つ前から n 走前まで」の平均（how="mean"）または最大（how="max"）。欠損は無視。
+
+    groupby().transform(lambda s: s.shift(1).rolling(n, min_periods=1).mean()) と同じ結果を、
+    馬ごとの関数呼び出しなしで出す（数十万頭ぶんのラムダ呼び出しが予測の大半の時間を占めていたため）。
+    """
+    m = pd.concat([gcol.shift(k) for k in range(1, n + 1)], axis=1)
+    return m.mean(axis=1) if how == "mean" else m.max(axis=1)
+
+
 def build_features(df: pd.DataFrame) -> pd.DataFrame:
     """load_base / add_derived 済みの df から特徴量を作る。
 
@@ -139,7 +149,7 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     g = df.groupby("horse_id", sort=False)
 
     def past_mean(col, n):
-        return g[col].transform(lambda s: s.shift(1).rolling(n, min_periods=1).mean())
+        return past_window(g[col], n, "mean")
 
     def past_last(col):
         return g[col].shift(1)
