@@ -319,8 +319,8 @@ with st.sidebar:
     if CFG.get("betting", {}).get("strategy", "market_win") == "market_win":
         _mw = CFG.get("betting", {}).get("market_win", {}) or {}
         budget = 10000
-        st.caption(f"買い方：オッズ入りモデルで、単勝の期待値 {_mw.get('min_ev', 1.2)} 以上・"
-                   f"オッズ {_mw.get('max_odds', 20)} 倍以下の馬を買う。金額は『今日の予想』で入れた"
+        st.caption(f"買い方：オッズ入りモデルで単勝の期待値が高い馬（{_mw.get('max_odds', 20)} 倍以下）を軸に、"
+                   "単勝・複勝・ワイド・三連複を買う。金額は『今日の予想』で入れた"
                    "1日の予算から自動で配分（config.yaml の betting で変更）")
     else:
         budget = st.number_input("1レースの予算（円）", 1000, 1_000_000, 10000, step=1000,
@@ -483,13 +483,17 @@ with tab_today:
         if plan.empty:
             st.success("この日は買い候補がありません。条件に届かないレースを見送るのも大切な戦略です。")
         else:
-            show = plan[["発走", "レース", "馬番", "馬名", "勝率", "オッズ", "期待値", "金額", "結果", "払戻"]].copy()
-            show["勝率"] = show["勝率"] * 100
+            show = plan[["発走", "レース", "券種", "買い目", "馬番", "馬名", "勝率", "オッズ", "期待値", "金額", "結果",
+                         "払戻"]].rename(columns={"馬番": "軸", "馬名": "軸の馬", "勝率": "的中確率"}).copy()
+            show["的中確率"] = show["的中確率"] * 100
             st.dataframe(show, hide_index=True, use_container_width=True, column_config={
-                "勝率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f 倍"),
-                "期待値": st.column_config.NumberColumn(format="%.2f", help="勝率×オッズ。1.2 以上を買う"),
+                "的中確率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f 倍"),
+                "期待値": st.column_config.NumberColumn(format="%.2f", help="的中確率×オッズ"),
                 "金額": YEN, "払戻": YEN})
-            st.caption("買い方：単勝。勝率はオッズ入りモデルの推定。金額は期待値の高い馬に多めに配っています。")
+            bt_sum = plan.groupby("券種", sort=False)["金額"].agg(["size", "sum"])
+            st.caption("買い方：単勝の期待値が高い馬を軸に、単勝・複勝・ワイド（人気上位3頭へ）・三連複（人気上位2頭と）。"
+                       "　内訳：" + "、".join(f"{k} {int(v['size'])}点 {int(v['sum']):,}円" for k, v in bt_sum.iterrows())
+                       + "。複勝・ワイドのオッズは下限の値。")
         wc, sc = st.columns(2)
         with wc:
             st.markdown(f"#### 注目（オッズ次第） {len(watch)} 頭")
@@ -507,8 +511,9 @@ with tab_today:
                          height=min(400, 38 + 35 * max(1, len(skips))))
 
         # ---- レースごとの予想（配分した金額で馬券を表示）
-        amounts = {(r_, int(n)): int(a) for r_, n, a in zip(plan["race_id"], plan["馬番"], plan["金額"])} \
-            if len(plan) else {}
+        tickets: dict = {}
+        for r_, bt_, c_, a_ in (zip(plan["race_id"], plan["券種"], plan["買い目"], plan["金額"]) if len(plan) else []):
+            tickets.setdefault(r_, []).append({"券種": bt_, "買い目": str(c_), "金額": int(a_)})
         st.markdown("#### レースごとの予想")
         f1, f2 = st.columns([2, 3])
         only = f1.segmented_control("表示", ["買い候補だけ", "すべて"],
@@ -523,7 +528,7 @@ with tab_today:
         for i, r in enumerate(shown):
             race = r["race"]
             rid = race.get("race_id")
-            bets = [{"券種": "単勝", "買い目": str(n), "金額": a} for (x, n), a in amounts.items() if x == rid]
+            bets = tickets.get(rid, [])
             with cols[i % 3].container(border=True):
                 st.markdown(
                     f'<div class="rc-head"><span class="rc-no">{race.get("venue", "")}{race.get("race_no", "")}R</span>'

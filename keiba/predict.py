@@ -249,9 +249,9 @@ class Predictor:
         bc = BetConfig.from_cfg(self.cfg)
         if self.strategy == "market_win":
             rule = market_win_rule(self.cfg)
-            bets = (market_win_bets(rows["horse_no"], rows["p_win_bet"], rows["odds_win"], **rule) if use_mkt
+            bets = (self._multi_bets(race_id, rows, odds_rows, live_odds) if use_mkt
                     else market_win_bets([], [], []))
-            reason = ("単勝の期待値が %.1f 以上（オッズ %g 倍以下）の馬がいません" % (rule["min_ev"], rule["max_odds"])
+            reason = ("軸になる馬（単勝の期待値が高く、オッズ %g 倍以下）がいません" % rule["max_odds"]
                       if use_mkt else "オッズ入りモデルが使えない（オッズ未発表・モデル未学習）ため判断できません")
         else:
             cands = candidates(probs, mk, bc) if mk else candidates(probs, {}, bc)
@@ -269,6 +269,45 @@ class Predictor:
         return RacePrediction(race, table, pace, bets, summary, upset, odds_status, notes)
 
     # -------------------------------------------------------------- 展開
+    @property
+    def bet_types(self) -> tuple:
+        """買う券種（config の betting.bet_types。既定は単勝・複勝・ワイド・三連複）。"""
+        from .multibet import BET_TYPES
+        t = (self.cfg.get("betting", {}) or {}).get("bet_types")
+        return tuple(x for x in (t or BET_TYPES) if x in BET_TYPES)
+
+    def _multi_bets(self, race_id: str, rows: pd.DataFrame, odds_rows: pd.DataFrame | None,
+                    live_odds: bool) -> pd.DataFrame:
+        """単勝の期待値が高い馬（軸）から、単勝・複勝・ワイド・三連複の買い目を作る（keiba.multibet）。
+
+        複勝・ワイド・三連複のオッズは、軸の候補がいるレースだけ取りに行く（取得の回数を減らすため）。
+        """
+        from .multibet import RULES, race_bets
+        rules = {k: v for k, v in RULES.items() if k in self.bet_types}
+        cols = ["券種", "買い目", "軸", "推定確率", "オッズ", "期待値", "ケリー", "金額"]
+        if not rules:
+            return pd.DataFrame(columns=cols)
+        g = pd.DataFrame({"horse_no": rows["horse_no"].astype(int).to_numpy(), "p_is_win": rows["p_win_bet"].to_numpy(),
+                          "p_is_top3": rows["p_top3"].to_numpy(), "odds_win": rows["odds_win"].astype(float).to_numpy(),
+                          "popularity": rows["popularity"].to_numpy()})
+        low = min(r["axis_ev"] for r in rules.values())
+        has_axis = ((g["p_is_win"] * g["odds_win"] >= low) & (g["odds_win"] <= 20) & (g["p_is_win"] >= 0.05)).any()
+        odds: dict = {}
+        if has_axis and any(k != "単勝" for k in rules):
+            have = set(odds_rows["bet_type"]) if odds_rows is not None and len(odds_rows) else set()
+            need = [t for t, bt in ((2, "複勝"), (5, "ワイド"), (7, "三連複")) if bt in rules and bt not in have]
+            extra = pd.DataFrame(self.col.fetch_odds(race_id, need, cache=False)) if (need and live_odds) else None
+            allr = pd.concat([x for x in (odds_rows, extra) if x is not None and len(x)], ignore_index=True)                 if (odds_rows is not None and len(odds_rows)) or (extra is not None and len(extra)) else None
+            if allr is not None:
+                for bt, m in odds_from_rows(allr).items():
+                    odds.update({(bt, c): v for c, v in m.items()})
+        b = pd.DataFrame(race_bets(g, odds, rules)).rename(columns={"確率": "推定確率"})
+        if b.empty:
+            return pd.DataFrame(columns=cols)
+        b["金額"] = int(market_win_rule(self.cfg)["stake"])
+        order = {k: i for i, k in enumerate(rules)}
+        return b.sort_values(["券種", "期待値"], key=lambda s: s.map(order) if s.name == "券種" else -s)[cols]             .reset_index(drop=True)
+
     def course_history(self, race: dict) -> pd.DataFrame:
         h = self.history
         return h[(h["venue_code"] == race["venue_code"]) & (h["surface"] == race["surface"]) &
@@ -500,7 +539,7 @@ def to_summary(p: RacePrediction) -> dict:
         "n_bets": p.bet_summary.get("点数", 0),
         "avg_ev": p.bet_summary.get("平均期待値"),
         "basis": p.bet_summary.get("basis"),
-        "bets": records(p.bets.drop(columns=["ケリー"], errors="ignore")),
+        "bets": records(p.bets),
         "horses": records(horses),
         "comments": {str(int(n)): c for n, c in zip(p.table["馬番"], p.table["根拠"])},
         "pace": {"ペース": p.pace.get("ペース"), "コメント": p.pace.get("コメント")},

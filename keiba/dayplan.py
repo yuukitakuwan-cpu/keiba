@@ -14,7 +14,8 @@ import math
 import numpy as np
 import pandas as pd
 
-BUY_COLUMNS = ["race_id", "発走", "レース", "馬番", "馬名", "勝率", "オッズ", "期待値", "ケリー"]
+BUY_COLUMNS = ["race_id", "発走", "レース", "券種", "買い目", "馬番", "馬名", "勝率", "オッズ", "期待値", "ケリー"]
+TYPE_ORDER = {"単勝": 0, "複勝": 1, "ワイド": 2, "馬連": 3, "三連複": 4}
 
 
 def day_rule(cfg: dict) -> dict:
@@ -49,10 +50,24 @@ def split_day(races: list[dict], rule: dict) -> tuple[pd.DataFrame, pd.DataFrame
             p, o = h["買い目用勝率"].astype(float), h["単勝オッズ"].astype(float)
             ev = p * o
             ok = (p >= rule["min_prob"]) & (o <= rule["max_odds"])
-            for i in h.index[ok & (ev >= rule["min_ev"])]:
-                buys.append({**base, "馬番": int(h.at[i, "馬番"]), "馬名": h.at[i, "馬名"], "勝率": float(p[i]),
-                             "オッズ": float(o[i]), "期待値": float(ev[i]),
-                             "ケリー": max(0.0, (p[i] * o[i] - 1) / (o[i] - 1)) if o[i] > 1 else 0.0})
+            names = dict(zip(h["馬番"].astype(int), h["馬名"]))
+            tickets = r.get("bets") or []
+            if tickets and all("券種" in t for t in tickets):
+                # 予想のときに作った買い目（単勝・複勝・ワイド・三連複。keiba.multibet）
+                for t in tickets:
+                    tp, to = float(t.get("推定確率") or 0), float(t.get("オッズ") or 0)
+                    ax = int(t.get("軸") or str(t["買い目"]).split("-")[0])
+                    buys.append({**base, "券種": t["券種"], "買い目": str(t["買い目"]), "馬番": ax,
+                                 "馬名": names.get(ax, ""), "勝率": tp, "オッズ": to,
+                                 "期待値": float(t.get("期待値") or tp * to),
+                                 "ケリー": float(t["ケリー"]) if t.get("ケリー") is not None
+                                 else (max(0.0, (tp * to - 1) / (to - 1)) if to > 1 else 0.0)})
+            else:
+                for i in h.index[ok & (ev >= rule["min_ev"])]:
+                    buys.append({**base, "券種": "単勝", "買い目": str(int(h.at[i, "馬番"])), "馬番": int(h.at[i, "馬番"]),
+                                 "馬名": h.at[i, "馬名"], "勝率": float(p[i]), "オッズ": float(o[i]),
+                                 "期待値": float(ev[i]),
+                                 "ケリー": max(0.0, (p[i] * o[i] - 1) / (o[i] - 1)) if o[i] > 1 else 0.0})
             for i in h.index[ok & (ev < rule["min_ev"]) & (ev >= rule["watch_ev"])]:
                 need = rule["min_ev"] / float(p[i])
                 if need <= rule["max_odds"]:
@@ -67,16 +82,22 @@ def split_day(races: list[dict], rule: dict) -> tuple[pd.DataFrame, pd.DataFrame
                     reason = notes[0]
             else:
                 e = ev[ok]
-                reason = (f"期待値 {rule['min_ev']} 以上の馬がいない（条件内の最高 {e.max():.2f}）" if len(e) else
+                reason = (f"軸になる馬がいない（単勝の期待値は条件内の最高 {e.max():.2f}）" if len(e) else
                           "勝率・オッズの条件を満たす馬がいない")
                 if (ev[~ok] >= rule["min_ev"]).any():
                     reason += f"。期待値は高いがオッズ {rule['max_odds']:g} 倍超などで外した馬あり"
             skips.append({**base, "レース名": race.get("race_name") or "", "理由": reason})
     cols_w = ["race_id", "発走", "レース", "馬番", "馬名", "勝率", "今のオッズ", "買いになるオッズ", "期待値"]
-    return (pd.DataFrame(buys, columns=BUY_COLUMNS).sort_values(["発走", "レース"]).reset_index(drop=True),
+    return (_sort(pd.DataFrame(buys, columns=BUY_COLUMNS)),
             pd.DataFrame(watch, columns=cols_w).sort_values(["発走", "レース"]).reset_index(drop=True),
             pd.DataFrame(skips, columns=["race_id", "発走", "レース", "レース名", "理由"])
             .sort_values(["発走", "レース"]).reset_index(drop=True))
+
+
+def _sort(b: pd.DataFrame) -> pd.DataFrame:
+    if b.empty:
+        return b.reset_index(drop=True)
+    return b.assign(_t=b["券種"].map(TYPE_ORDER).fillna(9)).sort_values(["発走", "レース", "_t", "買い目"])         .drop(columns="_t").reset_index(drop=True)
 
 
 def allocate_day(buys: pd.DataFrame, budget: float, rule: dict) -> pd.DataFrame:
@@ -97,7 +118,7 @@ def allocate_day(buys: pd.DataFrame, budget: float, rule: dict) -> pd.DataFrame:
             break
         b = b.iloc[:-1]
     b["金額"] = np.minimum(amt, int(budget // unit * unit))
-    return b.sort_values(["発走", "レース", "馬番"]).reset_index(drop=True)
+    return _sort(b) if "券種" in b else b.sort_values(["発走", "レース", "馬番"]).reset_index(drop=True)
 
 
 def settle(plan: pd.DataFrame, results: dict) -> pd.DataFrame:
@@ -111,8 +132,10 @@ def settle(plan: pd.DataFrame, results: dict) -> pd.DataFrame:
             state.append("結果待ち")
             continue
         pay = res["pay"]
-        hit = pay[(pay["bet_type"] == "単勝") & (pay["combination"].astype(str) == str(int(x["馬番"])))]
-        got = float(hit["payout"].iloc[0]) * x["金額"] / 100 if len(hit) else 0.0
+        bt = x["券種"] if "券種" in x and pd.notna(x["券種"]) else "単勝"
+        combo = str(x["買い目"]) if "買い目" in x and pd.notna(x["買い目"]) else str(int(x["馬番"]))
+        hit = pay[(pay["bet_type"] == bt) & (pay["combination"].astype(str) == combo)]
+        got = float(hit["payout"].sum()) * x["金額"] / 100 if len(hit) else 0.0
         back.append(got)
         state.append("的中" if got > 0 else "ハズレ")
     p["払戻"] = back

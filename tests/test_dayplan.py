@@ -76,3 +76,19 @@ def test_live_odds_falls_back_to_init_after_limit():
     assert col._live_odds("202605050601", 1)["rows"][0]["odds"] == 3.5   # limit → init
     col._live_odds("202605050601", 1)                                    # 以後は init だけ
     assert calls == ["update", "update", "init", "init"]
+
+
+def test_split_day_uses_multi_type_tickets_and_settles_them():
+    r = race("202605050604", [(1, 0.30, 5.0), (2, 0.35, 2.0), (3, 0.25, 3.5)])
+    r["bets"] = [{"券種": "単勝", "買い目": "1", "軸": 1, "推定確率": 0.30, "オッズ": 5.0, "期待値": 1.5, "ケリー": 0.125},
+                 {"券種": "ワイド", "買い目": "1-2", "軸": 1, "推定確率": 0.45, "オッズ": 3.0, "期待値": 1.35,
+                  "ケリー": 0.175}]
+    buys, _, skips = split_day([r], RULE)
+    assert list(zip(buys["券種"], buys["買い目"])) == [("単勝", "1"), ("ワイド", "1-2")]
+    assert skips.empty and (buys["馬名"] == "馬1").all()
+    plan = allocate_day(buys, 1000, RULE)
+    pay = pd.DataFrame({"bet_type": ["単勝", "ワイド", "ワイド"], "combination": ["2", "1-2", "2-3"],
+                        "payout": [200, 310, 150]})
+    s = settle(plan, {"202605050604": {"pos": {2: 1, 1: 2}, "pay": pay}}).set_index("券種")
+    assert s.at["単勝", "結果"] == "ハズレ" and s.at["ワイド", "結果"] == "的中"
+    assert s.at["ワイド", "払戻"] == 310 * s.at["ワイド", "金額"] / 100
