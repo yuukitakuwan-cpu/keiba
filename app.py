@@ -174,10 +174,11 @@ def chart_layout(fig, height=340, title=None):
 
 
 # 大きな表は cache_resource（毎回コピーしない。cache_data だと再表示のたびに数秒かかる）。中身は書き換えないこと
-@st.cache_resource(ttl=6 * 3600, show_spinner="データを読み込んでいます…")
-def base_data() -> pd.DataFrame:
-    from keiba.features import load_base
-    return load_base(ENGINE)
+@st.cache_resource(max_entries=1, show_spinner="データを読み込んでいます…")
+def stats_data(mtime: float) -> dict | None:
+    """画面「データ分析」用の軽いデータ（keiba.stats.build_stats_frame で作ったファイル）。"""
+    from keiba.stats import load_stats_frame
+    return load_stats_frame(CFG)
 
 
 @st.cache_resource(show_spinner="モデルと履歴データを準備しています…")
@@ -1218,10 +1219,28 @@ if PAGE == "🎯 成績と目標":
 
 # ======================================================================= データ分析
 if PAGE == "📊 データ分析":
-    df = base_data()
-    if df.empty:
-        st.info("データがありません。『データ・モデル』で取得してください。")
+    from keiba.stats import stats_cache_path
+    _sp = stats_cache_path(CFG)
+    sd = stats_data(_sp.stat().st_mtime) if _sp.exists() else None
+    _job = st.session_state.get("stats_job")
+    _busy = _job is not None and _job.poll() is None
+    h1, h2 = st.columns([3, 1.3])
+    if sd is not None:
+        h1.caption(f"{sd['last']} までのデータ（{sd['rows']:,} 頭・{sd['built_at'].replace('T', ' ')} 作成）。"
+                   "毎週の結果取り込みのあとに自動で新しくなります。")
+    if h2.button("作り直し中…（約2分半）" if _busy else "最新のデータで作り直す", disabled=_busy,
+                 use_container_width=True, key="stats_rebuild",
+                 help="データベースの最新の内容で、この画面用のデータを作り直します（裏で動きます。約2分半）"):
+        _log = resolve_path(CFG, "data/logs/stats_cache.log")
+        with open(_log, "a", encoding="utf-8") as f:
+            st.session_state["stats_job"] = subprocess.Popen([sys.executable, "-m", "keiba", "stats-cache"],
+                                                             cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
+        st.rerun()
+    if sd is None:
+        st.info("この画面用のデータがまだありません。右上の『最新のデータで作り直す』を押してください（約2分半）。"
+                if not _busy else "この画面用のデータを作っています（約2分半）。終わったらページを読み直してください。")
     else:
+        df = sd["df"]
         c1, c2 = st.columns([2, 3])
         dim = c1.selectbox("切り口", list(DIMENSIONS), index=list(DIMENSIONS).index("脚質"))
         metric = c2.segmented_control("グラフ", ["複勝率", "勝率", "単勝回収率", "複勝回収率"], default="複勝率") or "複勝率"
@@ -1229,9 +1248,7 @@ if PAGE == "📊 データ分析":
             fc = st.columns(3)
             filters = {}
             for i, (label, col) in enumerate(FILTER_COLUMNS.items()):
-                vals = sorted(df[col].dropna().unique().tolist(), key=lambda x: (str(type(x)), x))
-                if len(vals) > 300:
-                    vals = df[col].value_counts().head(300).index.tolist()
+                vals = sd["options"].get(col, [])
                 sel_ = fc[i % 3].multiselect(label, vals, key=f"f_{col}")
                 if sel_:
                     filters[col] = sel_

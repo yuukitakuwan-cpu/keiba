@@ -258,6 +258,13 @@ def weekly(cfg: dict | None = None, today: dt.date | None = None) -> Path:
     st = col.run(start, today)
     lines += ["## 1. データ更新", f"- 取得したレース: {st.get('races_new', 0)} / リクエスト {st.get('requests')} 回", ""]
 
+    # 画面「データ分析」用の軽いデータも新しいデータで作り直す
+    try:
+        from .stats import build_stats_frame
+        build_stats_frame(cfg, eng)
+    except Exception as e:  # noqa: BLE001
+        log.warning("データ分析用のデータを作れませんでした: %s", e)
+
     # 2. 答え合わせ
     rv = review(eng, start.isoformat(), today.isoformat())
     lines += ["## 2. 予想の答え合わせ"]

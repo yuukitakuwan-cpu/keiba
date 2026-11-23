@@ -150,3 +150,61 @@ def upset_rate(df: pd.DataFrame, by: Iterable[str], popularity_threshold: int = 
         "勝ち馬平均人気": g["popularity"].mean(),
     })
     return out.reset_index()
+
+
+# ------------------------------------------------------------------ 画面「データ分析」用の軽いデータ
+# 全データ（130万行・数十列）を毎回作ると約3分かかるため、集計に使う列だけを
+# 文字は category 型にして1つのファイルに保存しておく（データの取り込み後に作り直す）。
+STATS_BASE_COLS = ["race_id", "date", "is_win", "is_top2", "is_top3", "has_payout", "win_payout", "place_payout"]
+
+
+def stats_columns() -> list[str]:
+    cols = set(STATS_BASE_COLS) | set(FILTER_COLUMNS.values())
+    for v in DIMENSIONS.values():
+        cols |= set(v)
+    return sorted(cols)
+
+
+def stats_cache_path(cfg: dict):
+    from .config import resolve_path
+    return resolve_path(cfg, "data/cache/stats_frame.pkl")
+
+
+def build_stats_frame(cfg: dict, engine=None) -> dict:
+    """集計用の軽いデータを作って保存する。返り値は {"df", "options", "last", "rows", "built_at"}。"""
+    import datetime as dt
+
+    from . import db
+    from .features import load_base
+    engine = engine or db.get_engine(cfg)
+    base = load_base(engine)
+    cols = [c for c in stats_columns() if c in base.columns]
+    df = base[cols].copy()
+    del base
+    for c in df.columns:
+        if c != "date" and (df[c].dtype == object or pd.api.types.is_string_dtype(df[c])):
+            df[c] = df[c].astype("category")
+    for c in ("is_win", "is_top2", "is_top3"):
+        if c in df:
+            df[c] = df[c].astype("int8")
+    # 絞り込みの選択肢（毎回130万行から作ると遅いので一緒に保存）
+    options = {}
+    for col in FILTER_COLUMNS.values():
+        if col not in df:
+            continue
+        vc = df[col].value_counts()
+        vals = vc.index.tolist() if len(vc) <= 300 else vc.head(300).index.tolist()
+        options[col] = sorted(vals, key=lambda x: (str(type(x)), x))
+    out = {"df": df, "options": options, "last": str(df["date"].max().date()) if len(df) else "",
+           "rows": len(df), "built_at": dt.datetime.now().isoformat(timespec="minutes")}
+    p = stats_cache_path(cfg)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    pd.to_pickle(out, tmp)
+    tmp.replace(p)
+    return out
+
+
+def load_stats_frame(cfg: dict) -> dict | None:
+    p = stats_cache_path(cfg)
+    return pd.read_pickle(p) if p.exists() else None

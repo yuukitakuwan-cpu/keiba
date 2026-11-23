@@ -142,6 +142,13 @@ def cmd_weekly(a) -> None:
     print(f"レポート: {weekly()}")
 
 
+def cmd_stats_cache(a) -> None:
+    from .config import load_config
+    from .stats import build_stats_frame
+    out = build_stats_frame(load_config(a.config))
+    print(f"データ分析用のデータを作りました：{out['rows']:,} 行（{out['last']} まで）")
+
+
 def cmd_jravan(a) -> None:
     from .config import load_config
     from .jravan.download import DEFAULT_SPECS, import_file, run
@@ -251,6 +258,9 @@ def main(argv=None) -> None:
 
     w = sub.add_parser("weekly", help="結果の取り込み→答え合わせ→再学習（日曜の夜用）")
     w.set_defaults(func=cmd_weekly)
+
+    sc = sub.add_parser("stats-cache", help="画面『データ分析』用の軽いデータを作り直す（約3分）")
+    sc.set_defaults(func=cmd_stats_cache)
 
     jv = sub.add_parser("jravan", help="JRA-VAN Data Lab.（JV-Link）からデータを取り込む")
     jv.add_argument("--setup", action="store_true", help="過去分をまとめて取る（初回。JRA-VAN のダイアログが出ることがあります）")
