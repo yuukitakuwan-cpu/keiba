@@ -194,3 +194,114 @@ def add_adopted(df: pd.DataFrame) -> pd.DataFrame:
 EXPERIMENTS["noise"] = ("比較用：乱数の列（偶然のぶれの大きさを見る）", add_noise, NOISE_FEATURES)
 EXPERIMENTS["adopted"] = ("採用3つをまとめて（馬場バイアス＋不利出遅れ＋展開）", add_adopted,
                           BIAS_FEATURES + TROUBLE_FEATURES + PACE_FEATURES)
+
+
+# ------------------------------------------------------------------ 5. 乗り替わりの質（騎手の格上げ・格下げ）
+JOCKEY_UP_FEATURES = ["jockey_up_top3", "jockey_up_win", "jockey_up_changed"]
+
+
+def add_jockey_up(df: pd.DataFrame) -> pd.DataFrame:
+    """今回の騎手の成績（前日まで）− 前走の騎手の、前走時点の成績。乗り替わりで上手い騎手に替わったか。"""
+    df = df.sort_values(["horse_id", "date", "race_id"])
+    g = df.groupby("horse_id", sort=False)
+    df["jockey_up_top3"] = df["j_top3_rate"] - g["j_top3_rate"].shift(1)
+    df["jockey_up_win"] = df["j_win_rate"] - g["j_win_rate"].shift(1)
+    df["jockey_up_changed"] = df["jockey_up_top3"].where(df["jockey_id"] != g["jockey_id"].shift(1), 0.0)
+    return df.sort_values(["date", "race_id", "horse_no"]).reset_index(drop=True)
+
+
+# ------------------------------------------------------------------ 6. 前走の人気と着順のずれ
+SURPRISE_FEATURES = ["prev_pop_gap", "pop_gap_mean3", "prev_log_odds", "prev_beat_market"]
+
+
+def add_prev_surprise(df: pd.DataFrame) -> pd.DataFrame:
+    """前走で人気より走った（プラス）か走らなかった（マイナス）か。市場は前走の着順に引っぱられやすい、という仮説。
+
+    pop_gap = 人気の位置（人気/頭数）− 着順の位置（着順/頭数）
+    prev_beat_market = 前走の「勝ったか − 単勝オッズから出した勝率」
+    """
+    fs = df["field_size"].astype(float).clip(lower=1)
+    obs = (df["_obs"] == 1) & df["finish_pos"].notna()
+    gap = (df["popularity"].astype(float) / fs - df["finish_pos"].astype(float) / fs).where(obs)
+    p = (0.8 / df["odds_win"].astype(float)).where(df["odds_win"] > 0)
+    beat = (df["is_win"].astype(float) - p).where(obs)
+    df["_gap"], df["_lo"], df["_beat"] = gap, np.log(df["odds_win"].astype(float).where(df["odds_win"] > 0)), beat
+    df = df.sort_values(["horse_id", "date", "race_id"])
+    g = df.groupby("horse_id", sort=False)
+    df["prev_pop_gap"] = g["_gap"].shift(1)
+    df["pop_gap_mean3"] = _past(g["_gap"], 3, "mean")
+    df["prev_log_odds"] = g["_lo"].shift(1)
+    df["prev_beat_market"] = g["_beat"].shift(1)
+    df = df.drop(columns=["_gap", "_lo", "_beat"])
+    return df.sort_values(["date", "race_id", "horse_no"]).reset_index(drop=True)
+
+
+# ------------------------------------------------------------------ 7. ベスト体重との差
+WEIGHT_FEATURES = ["wt_vs_good", "wt_vs_max", "wt_vs_min", "wt_diff_abs"]
+
+
+def add_weight_best(df: pd.DataFrame) -> pd.DataFrame:
+    """今回の馬体重 − 過去に3着以内だったときの平均体重（好走体重）。過去の最大・最小体重との差も。"""
+    w = df["horse_weight"].astype(float).where(df["horse_weight"].astype(float).between(300, 700))
+    df["_w"] = w
+    df["_wg"] = w.where(df["is_top3"] == 1)
+    df = df.sort_values(["horse_id", "date", "race_id"])
+    g = df.groupby("horse_id", sort=False)
+    s = g["_wg"].transform(lambda x: x.shift(1).expanding().mean())
+    df["wt_vs_good"] = df["_w"] - s
+    df["wt_vs_max"] = df["_w"] - g["_w"].transform(lambda x: x.shift(1).expanding().max())
+    df["wt_vs_min"] = df["_w"] - g["_w"].transform(lambda x: x.shift(1).expanding().min())
+    df["wt_diff_abs"] = df["weight_diff"].astype(float).abs()
+    df = df.drop(columns=["_w", "_wg"])
+    return df.sort_values(["date", "race_id", "horse_no"]).reset_index(drop=True)
+
+
+# ------------------------------------------------------------------ 8. 休み明け何走目
+LAYOFF_FEATURES = ["runs_since_layoff", "prev_layoff_days", "second_after_layoff"]
+
+
+def add_layoff(df: pd.DataFrame, gap: int = 70) -> pd.DataFrame:
+    """休み（gap 日以上）明けから何走目か（休み明け初戦＝1）。「叩き2走目」が良いという通説を確かめる。"""
+    df = df.sort_values(["horse_id", "date", "race_id"])
+    d = df["days_since_prev"].astype(float)
+    brk = (d.isna() | (d >= gap)).astype(int)
+    blk = brk.groupby(df["horse_id"], sort=False).cumsum()
+    df["runs_since_layoff"] = df.groupby([df["horse_id"], blk], sort=False).cumcount() + 1
+    df["prev_layoff_days"] = df.groupby("horse_id", sort=False)["days_since_prev"].shift(1).astype(float)
+    df["second_after_layoff"] = ((df["runs_since_layoff"] == 2) & (df["prev_layoff_days"] >= gap)).astype(float)
+    return df.sort_values(["date", "race_id", "horse_no"]).reset_index(drop=True)
+
+
+# ------------------------------------------------------------------ 9. 遠征（東西の所属と競馬場）
+TRAVEL_FEATURES = ["is_travel", "is_local_venue", "trainer_travel_top3"]
+_EAST = {"01", "02", "03", "04", "05", "06"}  # 札幌・函館・福島・新潟・東京・中山（関東側）
+
+
+def add_travel(df: pd.DataFrame) -> pd.DataFrame:
+    """美浦の馬が関西・中京・小倉で、栗東の馬が関東・北で走るか（遠征）。北海道・小倉は滞在の多い場。
+    trainer_travel_top3：その調教師の遠征時の複勝率（前日までの累計、少数は全体の値に縮める）。
+    """
+    aff = df["trainer_affiliation"].fillna("")
+    east_v = df["venue_code"].astype(str).isin(_EAST)
+    travel = ((aff.str.contains("美浦") & ~east_v) | (aff.str.contains("栗東") & east_v))
+    df["is_travel"] = travel.astype(float).where(aff.str.contains("美浦|栗東"))
+    df["is_local_venue"] = df["venue_code"].astype(str).isin({"01", "02", "10"}).astype(float)
+    obs = (df["_obs"] == 1)
+    t = pd.DataFrame({"trainer_id": df["trainer_id"], "date": df["date"],
+                      "n": (obs & travel).astype(float), "t3": (obs & travel).astype(float) * df["is_top3"].fillna(0)})
+    a = t.groupby(["trainer_id", "date"]).sum().reset_index().sort_values("date")
+    gg = a.groupby("trainer_id")
+    a["cn"], a["ct3"] = gg["n"].cumsum() - a["n"], gg["t3"].cumsum() - a["t3"]
+    a["trainer_travel_top3"] = (a["ct3"] + 10 * 0.21) / (a["cn"] + 10)
+    m = df[["trainer_id", "date"]].merge(a[["trainer_id", "date", "trainer_travel_top3"]], on=["trainer_id", "date"],
+                                         how="left")
+    df["trainer_travel_top3"] = m["trainer_travel_top3"].to_numpy() * df["is_travel"]
+    return df
+
+
+EXPERIMENTS["jockey_up"] = ("乗り替わりの質（今回の騎手の成績 − 前走の騎手の成績）", add_jockey_up, JOCKEY_UP_FEATURES)
+EXPERIMENTS["surprise"] = ("前走の人気と着順のずれ（市場が前走着順に引っぱられる仮説）", add_prev_surprise,
+                           SURPRISE_FEATURES)
+EXPERIMENTS["weight"] = ("ベスト体重との差（好走時の平均体重・過去の最大最小との差）", add_weight_best, WEIGHT_FEATURES)
+EXPERIMENTS["layoff"] = ("休み明け何走目（叩き2走目の通説）", add_layoff, LAYOFF_FEATURES)
+EXPERIMENTS["travel"] = ("遠征（美浦・栗東の所属と競馬場、調教師の遠征成績）", add_travel, TRAVEL_FEATURES)
