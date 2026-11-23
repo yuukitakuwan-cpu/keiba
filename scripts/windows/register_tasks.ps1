@@ -20,16 +20,16 @@ $a2 = New-ScheduledTaskAction -Execute "$here\run_weekly.bat"
 Register-ScheduledTask -TaskName "keiba-weekly" -Trigger $t2 -Action $a2 -Settings $settings `
     -Description "競馬：結果の取り込み・答え合わせ・再学習" -Force
 
-# オッズの時系列：金・土 20:00 に翌日の「前日」、土・日 8:20 に「朝」、8:50 から発走30分前・10分前
-$t3 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Friday,Saturday -At 20:00
+# オッズの時系列：毎日 20:00 に翌日の「前日」、8:20 に「朝」、8:50 から発走30分前・10分前（祝日開催も取るため毎日。レースの無い日はすぐ終わる）
+$t3 = New-ScheduledTaskTrigger -Daily -At 20:00
 $a3 = New-ScheduledTaskAction -Execute "$here\run_odds.bat" -Argument "odds-snapshot --label prev"
 Register-ScheduledTask -TaskName "keiba-odds-prev" -Trigger $t3 -Action $a3 -Settings $settings `
     -Description "競馬：前日のオッズを保存" -Force
-$t4 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday,Sunday -At 8:20
+$t4 = New-ScheduledTaskTrigger -Daily -At 8:20
 $a4 = New-ScheduledTaskAction -Execute "$here\run_odds.bat" -Argument "odds-snapshot --label morning"
 Register-ScheduledTask -TaskName "keiba-odds-morning" -Trigger $t4 -Action $a4 -Settings $settings `
     -Description "競馬：当日朝のオッズを保存" -Force
-$t5 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday,Sunday -At 8:50
+$t5 = New-ScheduledTaskTrigger -Daily -At 8:50
 $a5 = New-ScheduledTaskAction -Execute "$here\run_odds.bat" -Argument "odds-watch"
 $settingsLong = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun `
     -ExecutionTimeLimit (New-TimeSpan -Hours 10) -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries
