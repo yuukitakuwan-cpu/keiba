@@ -274,6 +274,30 @@ def compare_table(horses: pd.DataFrame, result: dict) -> pd.DataFrame:
     return h.sort_values("予想着順")[keep].reset_index(drop=True)
 
 
+def horse_view(horses: pd.DataFrame, result: dict | None) -> pd.DataFrame:
+    """1頭1行：予想の順位・印・推定勝率・オッズ・人気・実際の着順（結果がまだなら空）を並べた表。"""
+    h = horses.copy()
+    if "予想着順" not in h:
+        h = h.sort_values("推定勝率", ascending=False)
+        h["予想着順"] = range(1, len(h) + 1)
+    pos = (result or {}).get("pos", {})
+    h["着順"] = pd.array([pos.get(int(n)) for n in h["馬番"]], dtype="Int64")
+    h["推定勝率"] = h["推定勝率"].astype(float) * 100 if "推定勝率" in h else np.nan
+    out = pd.DataFrame({"予想": h["予想着順"].astype(int), "印": h.get("印", ""), "馬番": h["馬番"].astype(int),
+                        "馬名": h["馬名"], "推定勝率": h["推定勝率"], "単勝オッズ": h.get("単勝オッズ"),
+                        "人気": pd.array(h.get("人気"), dtype="Int64") if "人気" in h else pd.NA, "着順": h["着順"]})
+    return out.sort_values("予想").reset_index(drop=True)
+
+
+HORSE_VIEW_CFG = {
+    "予想": st.column_config.NumberColumn(help="モデルの予想順位"),
+    "推定勝率": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=60,
+                                             help="モデルが見た勝つ確率"),
+    "単勝オッズ": st.column_config.NumberColumn(format="%.1f 倍"),
+    "着順": st.column_config.NumberColumn(help="実際の着順（結果がまだなら空）"),
+}
+
+
 def result_line(result: dict, horses: pd.DataFrame) -> str:
     """「結果 1着 8◎ 2着 5 3着 7○」と、予想との順位相関。"""
     marks = dict(zip(horses["馬番"].astype(int), horses["印"])) if "印" in horses else {}
@@ -382,9 +406,14 @@ with st.sidebar:
             db_status.clear()
             st.rerun()
 
-tab_today, tab_race, tab_dutch, tab_results, tab_goal, tab_stats, tab_data = st.tabs(
-    ["📋 今日の予想", "🔍 レース詳細", "🧮 損しない買い方", "🏁 レース結果", "🎯 成績と目標", "📊 データ分析",
-     "⚙️ データ・モデル"])
+# 画面の切り替え：選んだ画面のコードだけを動かす（st.tabs は全タブを毎回計算するため遅い）
+PAGES = ["📋 今日の予想", "🔍 レース詳細", "🧮 損しない買い方", "🏁 レース結果", "🎯 成績と目標", "📊 データ分析",
+         "⚙️ データ・モデル"]
+if "page" not in st.session_state:
+    _qp = st.query_params.get("p")
+    st.session_state["page"] = PAGES[int(_qp)] if _qp and _qp.isdigit() and int(_qp) < len(PAGES) else PAGES[0]
+PAGE = st.segmented_control("画面", PAGES, key="page", label_visibility="collapsed") or PAGES[0]
+st.query_params["p"] = str(PAGES.index(PAGE))
 
 # ======================================================================= 今日の予想
 def _job_running() -> bool:
@@ -443,7 +472,7 @@ def _plan_history(files: dict, budget: float, rule: dict) -> pd.DataFrame:
     return pd.DataFrame(hist)
 
 
-with tab_today:
+if PAGE == "📋 今日の予想":
     from keiba.dayplan import allocate_day, day_reserves, day_rule, settle, split_day
     rule = day_rule(CFG)
     files = prediction_files()
@@ -608,23 +637,37 @@ with tab_today:
                     reason = skips.loc[skips["race_id"] == rid, "理由"]
                     if len(reason):
                         st.caption(reason.iloc[0])
-                if res is not None:
-                    with st.expander("予想着順と実際の着順"):
-                        st.dataframe(compare_table(pd.DataFrame(r["horses"]), res), hide_index=True,
-                                     use_container_width=True)
-                with st.expander("各馬・根拠"):
-                    hs = pd.DataFrame(r["horses"])
-                    keep = [c for c in ("予想着順", "印", "馬番", "馬名", "騎手", "推定勝率", "単勝オッズ", "人気") if c in hs]
-                    st.dataframe(hs[keep], hide_index=True, use_container_width=True, column_config={
-                        "推定勝率": st.column_config.ProgressColumn(format="%.2f", min_value=0, max_value=max(
-                            0.3, float(hs["推定勝率"].max() if "推定勝率" in hs else 0.3))),
-                        "単勝オッズ": st.column_config.NumberColumn(format="%.1f")})
+                with st.expander("全馬：推定勝率・予想・着順" if res is not None else "全馬：推定勝率・予想"):
+                    st.dataframe(horse_view(pd.DataFrame(r["horses"]), res), hide_index=True,
+                                 use_container_width=True, column_config=HORSE_VIEW_CFG)
                     for n, ctext in list(r.get("comments", {}).items())[:5]:
                         st.caption(f"{n}番：{ctext}")
                     for h in r["upset"].get("穴馬候補", []):
                         st.caption(f"穴馬候補 {h.get('馬番')} {h.get('馬名')}（{h.get('人気')}番人気）：{h.get('理由')}")
                     for n in r.get("notes", []):
                         st.caption(f"⚠ {n}")
+
+        # ---- この日の全馬を1つの表で（レース・推定勝率・予想・着順）
+        with st.expander("この日の全馬を1つの表で見る（推定勝率・予想・着順）"):
+            allh = []
+            for r in sorted(races, key=lambda r: (r["race"].get("start_time") or "99:99", r["race"].get("venue") or "")):
+                if not r.get("horses"):
+                    continue
+                v = horse_view(pd.DataFrame(r["horses"]), results.get(r["race"].get("race_id")))
+                v.insert(0, "レース", f'{r["race"].get("venue", "")}{r["race"].get("race_no", "")}R')
+                v.insert(0, "発走", r["race"].get("start_time") or "")
+                allh.append(v)
+            if allh:
+                av = pd.concat(allh, ignore_index=True)
+                g1, g2 = st.columns([2, 3])
+                top_only = g1.toggle("各レースの予想3位まで", value=True, key="all_top3")
+                if top_only:
+                    av = av[av["予想"] <= 3]
+                if av["着順"].notna().any():
+                    hit1 = av[(av["予想"] == 1) & av["着順"].notna()]
+                    g2.caption(f"予想1位の馬：1着 {int((hit1['着順'] == 1).sum())} / {len(hit1)} レース、"
+                               f"3着以内 {int((hit1['着順'] <= 3).sum())} レース")
+                st.dataframe(av, hide_index=True, use_container_width=True, height=480, column_config=HORSE_VIEW_CFG)
 
         # ---- これまでの答え合わせ（同じ予算・同じ配り方で、保存してある全部の日を計算し直す）
         with st.expander("これまでの答え合わせ（この配り方で買っていたら）"):
@@ -641,7 +684,7 @@ with tab_today:
             st.caption("オッズ入りモデルの勝率が無い古い予想の日は、買い候補が出ないため数に入りません。")
 
 # ======================================================================= レース詳細
-with tab_race:
+if PAGE == "🔍 レース詳細":
     st.caption("締切前に最新のオッズで予想し直すときに使います。")
     c1, c2, c3, c4 = st.columns([2, 2, 1, 1])
     today = dt.date.today()
@@ -684,8 +727,9 @@ with tab_race:
                 st.warning(n, icon="⚠️")
 
         if res is not None:
-            st.markdown("#### 予想着順と実際の着順")
-            st.dataframe(compare_table(p.table, res), hide_index=True, use_container_width=True)
+            st.markdown("#### 推定勝率・予想・着順")
+            st.dataframe(horse_view(p.table, res), hide_index=True, use_container_width=True,
+                         column_config=HORSE_VIEW_CFG)
         st.markdown("#### 各馬の評価")
         tb = p.table.copy()
         st.dataframe(tb.drop(columns=["推定複勝率", "買い目用勝率"], errors="ignore"), hide_index=True,
@@ -717,7 +761,7 @@ with tab_race:
         st.caption("期待値＝推定確率×オッズ。複勝・ワイドは下限オッズで計算。組み合わせの確率は推定勝率から Harville 法で計算。")
 
 # ======================================================================= 損しない買い方
-with tab_dutch:
+if PAGE == "🧮 損しない買い方":
     from keiba.dutch import (EXCLUSIVE, ORDERED, TYPE_CODE, combo_prob, drop_to_profit, dutch, make_combos,
                              summary as dutch_summary)
     st.caption("本命・対抗・穴を選んで資金を入れると、買い目のどれが当たっても払戻がほぼ同じになるように金額を分けます"
@@ -844,13 +888,35 @@ with tab_dutch:
 @st.cache_resource(ttl=6 * 3600, max_entries=2, show_spinner="2026年の予想と結果を読み込んでいます…")
 def results_year(path: str, mtime: float, year: int) -> pd.DataFrame:
     from keiba.results import load_year
-    return load_year(ENGINE, path, year)
+    return _disk_cache(f"results_year_{year}", mtime, lambda: load_year(ENGINE, path, year))
+
+
+def _disk_cache(name: str, mtime: float, make):
+    """重い計算の結果をファイルにも保存し、アプリを開き直しても使い回す（元の予想ファイルが変わったら作り直す）。"""
+    from keiba import multibet
+    tag = f"{int(mtime)}_{int(Path(multibet.__file__).stat().st_mtime)}"
+    f = resolve_path(CFG, f"data/cache/{name}_{tag}.pkl")
+    if f.exists():
+        try:
+            return pd.read_pickle(f)
+        except Exception:  # noqa: BLE001
+            pass
+    out = make()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    for old in f.parent.glob(f"{name}_*.pkl"):
+        old.unlink(missing_ok=True)
+    out.to_pickle(f)
+    return out
 
 
 @st.cache_resource(ttl=6 * 3600, max_entries=2,
                    show_spinner="複勝・ワイド・三連複のオッズから買い目を計算しています…（初回だけ30秒ほど）")
 def results_bets(path: str, mtime: float, year: int) -> pd.DataFrame:
     """その年の4券種の買い目（1点100円の前提・払戻倍率つき）。"""
+    return _disk_cache(f"results_bets_{year}", mtime, lambda: _results_bets(path, mtime, year))
+
+
+def _results_bets(path: str, mtime: float, year: int) -> pd.DataFrame:
     from keiba.backtest import load_market
     from keiba.multibet import COMBO_TYPES, RESERVE_TYPES, year_bets
     df = results_year(path, mtime, year)
@@ -864,7 +930,7 @@ def results_bets(path: str, mtime: float, year: int) -> pd.DataFrame:
     return b
 
 
-with tab_results:
+if PAGE == "🏁 レース結果":
     from keiba.multibet import BET_TYPES, RESERVE, RESERVE_TYPES, RULES, by_type, stake, topup
     from keiba.results import WF_PRED, monthly, race_table, summary
     RES_YEAR = 2026
@@ -1030,7 +1096,7 @@ with tab_results:
 
 
 # ======================================================================= 成績と目標
-with tab_goal:
+if PAGE == "🎯 成績と目標":
     from keiba.backtest import DEFAULT_STRATEGIES, Strategy, compare, equity_curve, run_backtest
     wf_path = resolve_path(CFG, "data/backtest/walk_forward_predictions.csv")
     st.caption(f"目標：回収率 {TARGET_ROI:.0%}。一日ごとの回収率は大きくぶれるので、月単位の平均と"
@@ -1151,7 +1217,7 @@ with tab_goal:
         st.caption("まだありません（日曜の夜の週次処理で作られます）。")
 
 # ======================================================================= データ分析
-with tab_stats:
+if PAGE == "📊 データ分析":
     df = base_data()
     if df.empty:
         st.info("データがありません。『データ・モデル』で取得してください。")
@@ -1201,7 +1267,7 @@ with tab_stats:
             st.download_button("CSVで保存", t.to_csv(index=False).encode("utf-8-sig"), "stats.csv")
 
 # ======================================================================= データ・モデル
-with tab_data:
+if PAGE == "⚙️ データ・モデル":
     s = db_status()
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("レース数", f"{int(s['races']):,}")

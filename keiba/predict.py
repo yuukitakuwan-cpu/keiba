@@ -104,6 +104,10 @@ class Predictor:
         self.fetch_missing_horses = fetch_missing_horses
         self._history: pd.DataFrame | None = None
         self._raw: pd.DataFrame | None = None
+        # 過去データから作る小さな集計（コース別の履歴・波乱率）。その日の分は保存して、オッズ更新で使い回す
+        self.ctx: dict = {"course": {}, "surf_upset": None, "class_upset": {}}
+        self.lazy_reserve = False
+        self._reserve_pending: float | None = None
 
     @property
     def history(self) -> pd.DataFrame:
@@ -267,6 +271,8 @@ class Predictor:
         summary["basis"] = "market" if (self.strategy == "market_win" and use_mkt) else "blend"
         if self.strategy == "market_win" and use_mkt:
             summary["reserve"] = reserve
+            if self._reserve_pending is not None:
+                summary["reserve_pending"] = self._reserve_pending
         upset = self.upset_score(rows, race, pace)
         return RacePrediction(race, table, pace, bets, summary, upset, odds_status, notes)
 
@@ -304,19 +310,28 @@ class Predictor:
                           "p_is_top3": rows["p_top3"].to_numpy(), "odds_win": rows["odds_win"].astype(float).to_numpy(),
                           "popularity": rows["popularity"].to_numpy()})
         rtype = self.reserve_type
+        self._reserve_pending = None
         low = min([r["axis_ev"] for r in rules.values()] + ([RESERVE["axis_ev"]] if rtype else []))
-        has_axis = ((g["p_is_win"] * g["odds_win"] >= low) & (g["odds_win"] <= 20) & (g["p_is_win"] >= 0.05)).any()
+        ok = (g["odds_win"] <= 20) & (g["p_is_win"] >= 0.05)
+        best = float((g["p_is_win"] * g["odds_win"])[ok].max()) if ok.any() else 0.0
         odds: dict = {}
-        if has_axis:
+        if best >= low:
+            # 取りに行くのは、軸の期待値から見て買い目が出うる券種だけ（1券種＝1回の取得、約3秒）
+            # lazy_reserve（1日分をまとめて予想するとき）は、準候補だけに要る券種はここでは取らない。
+            # 1日の買い候補が足りないと分かってから、見込みの高いレースだけ取る（keiba.weekly._fill_reserves）
+            def wanted(bt):
+                return ((bt in rules and best >= rules[bt]["axis_ev"])
+                        or (not self.lazy_reserve and bt == rtype and best >= RESERVE["axis_ev"]))
             have = set(odds_rows["bet_type"]) if odds_rows is not None and len(odds_rows) else set()
-            need = [t for t, bt in ((2, "複勝"), (5, "ワイド"), (7, "三連複"))
-                    if (bt in rules or bt == rtype) and bt not in have]
+            need = [t for t, bt in ((2, "複勝"), (5, "ワイド"), (7, "三連複")) if wanted(bt) and bt not in have]
             extra = pd.DataFrame(self.col.fetch_odds(race_id, need, cache=False)) if (need and live_odds) else None
-            allr = pd.concat([x for x in (odds_rows, extra) if x is not None and len(x)], ignore_index=True)                 if (odds_rows is not None and len(odds_rows)) or (extra is not None and len(extra)) else None
-            if allr is not None:
-                for bt, m in odds_from_rows(allr).items():
+            parts = [x for x in (odds_rows, extra) if x is not None and len(x)]
+            if parts:
+                for bt, m in odds_from_rows(pd.concat(parts, ignore_index=True)).items():
                     odds.update({(bt, c): v for c, v in m.items()})
         reserve = [{**x, "推定確率": x.pop("確率")} for x in reserve_bets(g, odds, rtype)] if rtype else []
+        self._reserve_pending = (best if (rtype and rtype != "単勝" and best >= RESERVE["axis_ev"]
+                                          and not any(k[0] == rtype for k in odds)) else None)
         b = pd.DataFrame(race_bets(g, odds, rules)).rename(columns={"確率": "推定確率"})
         if b.empty:
             return pd.DataFrame(columns=cols), reserve
@@ -326,9 +341,12 @@ class Predictor:
         return b.reset_index(drop=True), reserve
 
     def course_history(self, race: dict) -> pd.DataFrame:
-        h = self.history
-        return h[(h["venue_code"] == race["venue_code"]) & (h["surface"] == race["surface"]) &
-                 (h["distance"] == race["distance"])]
+        key = (race["venue_code"], race["surface"], race["distance"])
+        if key not in self.ctx["course"]:
+            h = self.history
+            self.ctx["course"][key] = h[(h["venue_code"] == key[0]) & (h["surface"] == key[1]) &
+                                        (h["distance"] == key[2])]
+        return self.ctx["course"][key]
 
     def pace_forecast(self, rows: pd.DataFrame, race: dict) -> dict:
         r = rows.copy()
@@ -470,15 +488,21 @@ class Predictor:
             rate = float(u["波乱率"].iloc[0])
             n = int(u["レース数"].iloc[0])
             # 全体平均へ縮める（レース数が少ないとき）
-            allu = upset_rate(self.history, ["surface"]).set_index("surface")
+            if self.ctx["surf_upset"] is None:
+                self.ctx["surf_upset"] = upset_rate(self.history, ["surface"]).set_index("surface")
+            allu = self.ctx["surf_upset"]
             base = float(allu.loc[race["surface"], "波乱率"]) if race["surface"] in allu.index else 0.35
             rate = (rate * n + base * 30) / (n + 30)
             hist_note = f"同コースで4番人気以下の勝利 {rate:.0%}（{n}レース）"
             parts["コースの波乱率"] = (min(1, max(0, (rate - 0.2) / 0.3)), 0.15, hist_note)
-        cl = self.history[self.history["class_code"] == race.get("class_code")]
-        if cl["race_id"].nunique() >= 20:
-            r = float(upset_rate(cl.assign(_k=1), ["_k"])["波乱率"].iloc[0])
-            parts["クラスの波乱率"] = (min(1, max(0, (r - 0.2) / 0.3)), 0.05, f"{race.get('class_code')} {r:.0%}")
+        cc = race.get("class_code")
+        if cc not in self.ctx["class_upset"]:
+            cl = self.history[self.history["class_code"] == cc]
+            self.ctx["class_upset"][cc] = (float(upset_rate(cl.assign(_k=1), ["_k"])["波乱率"].iloc[0])
+                                           if cl["race_id"].nunique() >= 20 else None)
+        r = self.ctx["class_upset"][cc]
+        if r is not None:
+            parts["クラスの波乱率"] = (min(1, max(0, (r - 0.2) / 0.3)), 0.05, f"{cc} {r:.0%}")
         n = len(rows)
         parts["頭数"] = (min(1, max(0, (n - 8) / 10)), 0.1, f"{n}頭")
         tc = race.get("track_condition")
@@ -557,6 +581,7 @@ def to_summary(p: RacePrediction) -> dict:
         "avg_ev": p.bet_summary.get("平均期待値"),
         "basis": p.bet_summary.get("basis"),
         "reserve": [{k: clean(v) for k, v in x.items()} for x in p.bet_summary.get("reserve", [])],
+        "reserve_pending": clean(p.bet_summary.get("reserve_pending")),
         "bets": records(p.bets),
         "horses": records(horses),
         "comments": {str(int(n)): c for n, c in zip(p.table["馬番"], p.table["根拠"])},

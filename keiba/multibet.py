@@ -19,7 +19,7 @@ import itertools
 import numpy as np
 import pandas as pd
 
-from .betting import harville_tables, kelly_fraction
+from .betting import kelly_fraction
 
 COMBO_TYPES = ("複勝", "ワイド", "三連複")
 
@@ -38,42 +38,95 @@ BET_TYPES = tuple(RULES)
 MAX_ODDS, MIN_PROB = 20.0, 0.05
 
 
-def race_bets(g: pd.DataFrame, odds: dict, rules: dict = RULES) -> list[dict]:
-    """1レース分（horse_no, p_is_win, p_is_top3, odds_win, popularity）→ 買い目の一覧（1点100円の前提）。
+class _Harville:
+    """必要な組み合わせだけを Harville の式で計算する（全部の並びを作る harville_tables と同じ値で、ずっと速い）。"""
 
-    odds：{(券種, 組み合わせ): 確定オッズ}（複勝・ワイドは下限）
+    def __init__(self, p_win: dict[int, float]):
+        nos = sorted(p_win)
+        p = np.array([max(float(p_win[n]), 1e-9) for n in nos])
+        p = p / p.sum()
+        self.p = dict(zip(nos, p))
+        self.nos = nos
+
+    def order(self, seq) -> float:
+        out, left = 1.0, 1.0
+        for x in seq:
+            px = self.p[x]
+            if left <= 1e-12:
+                return 0.0
+            out *= px / left
+            left -= px
+        return out
+
+    def place(self, x: int) -> float:
+        """3着以内に入る確率。"""
+        others = [h for h in self.nos if h != x]
+        tot = self.p[x]
+        for j in others:
+            tot += self.order((j, x))
+            for k in others:
+                if k != j:
+                    tot += self.order((j, k, x))
+        return tot
+
+    def wide(self, x: int, y: int) -> float:
+        """2頭とも3着以内に入る確率。"""
+        tot = 0.0
+        for k in self.nos:
+            if k in (x, y):
+                continue
+            for q in itertools.permutations((x, y, k)):
+                tot += self.order(q)
+        return tot
+
+    def trio(self, x: int, y: int, z: int) -> float:
+        return sum(self.order(q) for q in itertools.permutations((x, y, z)))
+
+
+def _race_lists(g) -> dict:
+    """1レース分を素のリストにする（pandas を1頭ずつ触ると遅いため）。"""
+    if isinstance(g, dict):
+        return g
+    return {"no": g["horse_no"].astype(int).tolist(), "pw": g["p_is_win"].astype(float).tolist(),
+            "pt": g["p_is_top3"].astype(float).tolist(), "ow": g["odds_win"].astype(float).tolist(),
+            "pop": g["popularity"].astype(float).tolist()}
+
+
+def race_bets(g, odds: dict, rules: dict = RULES) -> list[dict]:
+    """1レース分（horse_no, p_is_win, p_is_top3, odds_win, popularity の DataFrame か、_race_lists の形）
+    → 買い目の一覧（1点100円の前提）。odds：{(券種, 組み合わせ): 確定オッズ}（複勝・ワイドは下限）
     """
-    g = g[g["odds_win"] > 0]
-    if g.empty:
+    L = _race_lists(g)
+    rows = [(n, w, t, o, q) for n, w, t, o, q in zip(L["no"], L["pw"], L["pt"], L["ow"], L["pop"])
+            if o == o and o > 0 and w == w]
+    if not rows:
         return []
-    ev_w = g["p_is_win"] * g["odds_win"]
     low = min(r["axis_ev"] for r in rules.values())
-    axes = g[(ev_w >= low) & (g["odds_win"] <= MAX_ODDS) & (g["p_is_win"] >= MIN_PROB)]
-    if axes.empty:
+    axes = [(n, w, o) for n, w, t, o, q in rows if w * o >= low and o <= MAX_ODDS and w >= MIN_PROB]
+    if not axes:
         return []
-    pw = dict(zip(g["horse_no"].astype(int), g["p_is_win"]))
-    t = harville_tables(pw)
-    top3 = dict(zip(g["horse_no"].astype(int), g["p_is_top3"]))
-    pop = g.sort_values("popularity")["horse_no"].astype(int).tolist()
+    hv = _Harville({n: w for n, w, t, o, q in rows})
+    top3 = {n: t for n, w, t, o, q in rows}
+    pop = [n for n, w, t, o, q in sorted(rows, key=lambda r: (r[4] != r[4], r[4]))]
     out = []
-    for _, a in axes.iterrows():
-        x, aev = int(a["horse_no"]), float(a["p_is_win"] * a["odds_win"])
+    for x, pwx, owx in axes:
+        aev = pwx * owx
         cands = []
         if "単勝" in rules:
-            cands.append(("単勝", str(x), float(a["p_is_win"]), float(a["odds_win"])))
+            cands.append(("単勝", str(x), pwx, owx))
         if "複勝" in rules and ("複勝", str(x)) in odds:
-            cands.append(("複勝", str(x), 0.5 * float(top3[x]) + 0.5 * t["複勝(H)"][str(x)], odds[("複勝", str(x))]))
+            cands.append(("複勝", str(x), 0.5 * top3[x] + 0.5 * hv.place(x), odds[("複勝", str(x))]))
         others = [h for h in pop if h != x]
         if "ワイド" in rules:
             for m in others[:rules["ワイド"]["mates"]]:
                 c = "-".join(map(str, sorted((x, m))))
                 if ("ワイド", c) in odds:
-                    cands.append(("ワイド", c, t["ワイド"].get(c, 0.0), odds[("ワイド", c)]))
+                    cands.append(("ワイド", c, hv.wide(x, m), odds[("ワイド", c)]))
         if "三連複" in rules:
             for m1, m2 in itertools.combinations(others[:rules["三連複"]["mates"]], 2):
                 c = "-".join(map(str, sorted((x, m1, m2))))
                 if ("三連複", c) in odds:
-                    cands.append(("三連複", c, t["三連複"].get(c, 0.0), odds[("三連複", c)]))
+                    cands.append(("三連複", c, hv.trio(x, m1, m2), odds[("三連複", c)]))
         for bt, combo, p, o in cands:
             r = rules[bt]
             if aev >= r["axis_ev"] and p * o >= r["min_ev"]:
@@ -88,27 +141,49 @@ def race_bets(g: pd.DataFrame, odds: dict, rules: dict = RULES) -> list[dict]:
     return uniq
 
 
+def _by_race(df: pd.DataFrame, cols: list[str]) -> dict:
+    """race_id ごとに、列を素のリストにまとめた辞書（groupby より速い）。"""
+    d = df.sort_values("race_id", kind="stable")
+    rid = d["race_id"].astype(str).to_numpy()
+    if not len(rid):
+        return {}
+    cut = np.flatnonzero(rid[1:] != rid[:-1]) + 1
+    starts, ends = np.r_[0, cut], np.r_[cut, len(rid)]
+    arrs = {c: d[c].to_numpy(dtype=object).tolist() for c in cols}
+    return {rid[a]: {c: arrs[c][a:b] for c in cols} for a, b in zip(starts, ends)}
+
+
 def year_bets(df: pd.DataFrame, odds: pd.DataFrame, pays: pd.DataFrame, rules: dict = RULES,
               reserve: bool | str = False) -> pd.DataFrame:
-    """その年の予想（1頭1行）と確定オッズ・払戻 → 買い目（1点100円）と払戻。reserve=True なら準候補の元（複勝）。"""
-    ob = {k: {(b, c): float(v) for b, c, v in zip(x["bet_type"], x["combination"], x["odds"]) if pd.notna(v)}
-          for k, x in odds.groupby("race_id")} if len(odds) else {}
+    """その年の予想（1頭1行）と確定オッズ・払戻 → 買い目（1点100円）と払戻。reserve=True なら準候補の元。"""
+    ob = {k: {(b, c): float(v) for b, c, v in zip(x["bet_type"], x["combination"], x["odds"]) if v is not None
+              and v == v} for k, x in _by_race(odds, ["bet_type", "combination", "odds"]).items()}
     pb = {k: {(b, c): float(v) for b, c, v in zip(x["bet_type"], x["combination"], x["payout"])}
-          for k, x in pays.groupby("race_id")} if len(pays) else {}
+          for k, x in _by_race(pays, ["bet_type", "combination", "payout"]).items()}
+    d = df[df["p_is_win"].notna()]
+    races = _by_race(d, ["horse_no", "p_is_win", "p_is_top3", "odds_win", "popularity", "date"])
+    rt = (reserve if isinstance(reserve, str) else RESERVE["券種"]) if reserve else None
+    need_combo = any(bt in rules for bt in COMBO_TYPES)
     rows = []
-    for rid, g in df[df["p_is_win"].notna()].groupby("race_id", sort=False):
-        need_combo = any(bt in rules for bt in COMBO_TYPES)
+    for rid, x in races.items():
         if rid not in pb or (need_combo and rid not in ob):
             continue
-        found = race_bets(g, ob.get(rid, {}), rules)
-        if reserve:
-            rt = reserve if isinstance(reserve, str) else RESERVE["券種"]
-            found = [{**b, "区分": "準候補"} for b in reserve_bets(g, ob.get(rid, {}), rt)]
+        L = {"no": [int(v) for v in x["horse_no"]], "pw": [float(v) for v in x["p_is_win"]],
+             "pt": [float(v) for v in x["p_is_top3"]],
+             "ow": [float(v) if v is not None else float("nan") for v in x["odds_win"]],
+             "pop": [float(v) if v is not None else float("nan") for v in x["popularity"]]}
+        if rt:
+            found = [{**b, "区分": "準候補"} for b in reserve_bets(L, ob.get(rid, {}), rt)]
+        else:
+            found = race_bets(L, ob.get(rid, {}), rules)
         for b in found:
-            rows.append({"race_id": rid, "date": g["date"].iloc[0], **b,
+            rows.append({"race_id": rid, "date": x["date"][0], **b,
                          "払戻倍率": pb[rid].get((b["券種"], b["買い目"]), 0.0) / 100})
     cols = ["race_id", "date", "券種", "買い目", "軸", "確率", "オッズ", "期待値", "ケリー", "払戻倍率"]
-    return pd.DataFrame(rows, columns=cols + (["区分"] if reserve else []))
+    out = pd.DataFrame(rows, columns=cols + (["区分"] if reserve else []))
+    if len(out):
+        out["date"] = pd.to_datetime(out["date"])
+    return out
 
 
 def stake(bets: pd.DataFrame, mode: str = "flat", unit: int = 100, budget: float = 10000,
@@ -167,7 +242,7 @@ RESERVE = {"axis_ev": 0.85, "券種": "ワイド"}
 RESERVE_TYPES = ("ワイド", "複勝", "三連複", "単勝")
 
 
-def reserve_bets(g: pd.DataFrame, odds: dict, bet_type: str = "複勝") -> list[dict]:
+def reserve_bets(g, odds: dict, bet_type: str = "複勝") -> list[dict]:
     """準候補の元：単勝期待値 0.85 以上（20倍以下・勝率5%以上）の馬を軸にした bet_type の買い目。期待値の下限は付けない。"""
     if bet_type not in RULES:
         return []

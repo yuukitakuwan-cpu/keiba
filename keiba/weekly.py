@@ -49,9 +49,37 @@ def day_cache_path(cfg: dict, date: str) -> Path:
     return resolve_path(cfg, f"data/cache/day_{date}.pkl")
 
 
+def _fill_reserves(cfg: dict, pr: Predictor, summaries: list[dict]) -> None:
+    """1日の買い候補が min_per_day に届かないときだけ、準候補の券種のオッズを取りに行って準候補を作る。
+    取りに行くのは、軸の期待値が高い順に「足りない点数×2＋2」レースまで（取得は1回3秒かかるため）。"""
+    from .dayplan import day_rule
+    from .multibet import reserve_bets
+    rt = pr.reserve_type
+    code = {"複勝": 2, "ワイド": 5, "三連複": 7}.get(rt or "")
+    if not code:
+        return
+    need = day_rule(cfg)["min_per_day"] - sum(len(s.get("bets") or []) for s in summaries if s.get("basis") == "market")
+    pend = sorted([s for s in summaries if s.get("reserve_pending") is not None], key=lambda s: -s["reserve_pending"])
+    for s in summaries:
+        s.pop("reserve_pending", None)
+    if need <= 0:
+        return
+    for s in pend[:2 * need + 2]:
+        rid = s["race"]["race_id"]
+        rows = pr.col.fetch_odds(rid, (code,), cache=False)
+        odds = {(x["bet_type"], x["combination"]): float(x["odds"]) for x in rows if x.get("odds")}
+        h = [x for x in s.get("horses") or [] if x.get("単勝オッズ") and x.get("買い目用勝率") is not None]
+        L = {"no": [int(x["馬番"]) for x in h], "pw": [float(x["買い目用勝率"]) for x in h],
+             "pt": [float(x.get("推定複勝率") or 0) for x in h], "ow": [float(x["単勝オッズ"]) for x in h],
+             "pop": [float(x.get("人気") or 99) for x in h]}
+        s["reserve"] = [{**{k: v for k, v in b.items() if k != "確率"}, "推定確率": b["確率"]}
+                        for b in reserve_bets(L, odds, rt)]
+
+
 def _explain_all(cfg: dict, pr: Predictor, cards: list[dict], feat: pd.DataFrame, date: str, budget: int,
                  engine) -> tuple[list[str], list[dict]]:
     texts, summaries = [], []
+    pr.lazy_reserve = True
     for i, c in enumerate(cards):
         rid = c["race"]["race_id"]
         write_status(cfg, date, "オッズを取得して買い目を判断", i, len(cards))
@@ -63,6 +91,8 @@ def _explain_all(cfg: dict, pr: Predictor, cards: list[dict], feat: pd.DataFrame
         save_predictions(engine, feat[feat["race_id"] == rid], p, pr.model.version)
         texts.append(format_text(p))
         summaries.append(to_summary(p))
+    write_status(cfg, date, "準候補を確認", len(cards), len(cards))
+    _fill_reserves(cfg, pr, summaries)
     return texts, summaries
 
 
@@ -124,8 +154,9 @@ def _auto_predict(date: str, cfg: dict, budget: int, fetch_results: bool) -> Pat
     # オッズの更新だけなら特徴量を作り直さなくて済むように残しておく
     cp = day_cache_path(cfg, date)
     cp.parent.mkdir(parents=True, exist_ok=True)
-    pd.to_pickle({"model": pr.model.version, "cards": cards, "feat": feat}, cp)
     texts, summaries = _explain_all(cfg, pr, cards, feat, date, budget, col.engine)
+    # コース別の履歴などの集計も残す（オッズ更新で過去データ全体を読み直さずに済む）
+    pd.to_pickle({"model": pr.model.version, "cards": cards, "feat": feat, "ctx": pr.ctx}, cp)
     out = _write_day(cfg, date, pr.model.version, budget, texts, summaries)
     write_status(cfg, date, f"{len(summaries)} レースを予想しました", len(summaries), len(summaries), state="done")
     log.info("%d レースを予想しました → %s", len(texts), out)
@@ -143,7 +174,11 @@ def refresh_odds(date: str, cfg: dict | None = None, budget: int = 10000) -> Pat
         pr = Predictor(cfg)
         if cache["model"] != pr.model.version:  # モデルが替わっていたら作り直す
             return _auto_predict(date, cfg, budget, fetch_results=False)
+        if cache.get("ctx"):
+            pr.ctx = cache["ctx"]
         texts, summaries = _explain_all(cfg, pr, cache["cards"], cache["feat"], date, budget, pr.engine)
+        if not cache.get("ctx"):  # 古いキャッシュには集計が無いので、今回作った分を足しておく
+            pd.to_pickle({**cache, "ctx": pr.ctx}, cp)
         out = _write_day(cfg, date, pr.model.version, budget, texts, summaries)
         write_status(cfg, date, f"オッズを更新しました（{len(summaries)} レース）", len(summaries), len(summaries),
                      state="done")
