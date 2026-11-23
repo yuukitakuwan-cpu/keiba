@@ -249,8 +249,8 @@ class Predictor:
         bc = BetConfig.from_cfg(self.cfg)
         if self.strategy == "market_win":
             rule = market_win_rule(self.cfg)
-            bets = (self._multi_bets(race_id, rows, odds_rows, live_odds) if use_mkt
-                    else market_win_bets([], [], []))
+            bets, reserve = (self._multi_bets(race_id, rows, odds_rows, live_odds) if use_mkt
+                             else (market_win_bets([], [], []), []))
             reason = ("軸になる馬（単勝の期待値が高く、オッズ %g 倍以下）がいません" % rule["max_odds"]
                       if use_mkt else "オッズ入りモデルが使えない（オッズ未発表・モデル未学習）ため判断できません")
         else:
@@ -265,6 +265,8 @@ class Predictor:
             summary = {"判断": "購入候補あり", "合計金額": int(bets["金額"].sum()), "点数": int(len(bets)),
                        "平均期待値": round(float(ev), 2)}
         summary["basis"] = "market" if (self.strategy == "market_win" and use_mkt) else "blend"
+        if self.strategy == "market_win" and use_mkt:
+            summary["reserve"] = reserve
         upset = self.upset_score(rows, race, pace)
         return RacePrediction(race, table, pace, bets, summary, upset, odds_status, notes)
 
@@ -277,36 +279,40 @@ class Predictor:
         return tuple(x for x in (t or BET_TYPES) if x in BET_TYPES)
 
     def _multi_bets(self, race_id: str, rows: pd.DataFrame, odds_rows: pd.DataFrame | None,
-                    live_odds: bool) -> pd.DataFrame:
+                    live_odds: bool) -> tuple[pd.DataFrame, list[dict]]:
         """単勝の期待値が高い馬（軸）から、単勝・複勝・ワイド・三連複の買い目を作る（keiba.multibet）。
+        2つめの返り値は準候補の元（複勝。1日の買い候補が少ない日に足す）。
 
-        複勝・ワイド・三連複のオッズは、軸の候補がいるレースだけ取りに行く（取得の回数を減らすため）。
+        複勝・ワイド・三連複のオッズは、軸（または準候補）の候補がいるレースだけ取りに行く（取得の回数を減らすため）。
         """
-        from .multibet import RULES, race_bets
+        from .multibet import RESERVE, RULES, race_bets, reserve_bets
         rules = {k: v for k, v in RULES.items() if k in self.bet_types}
         cols = ["券種", "買い目", "軸", "推定確率", "オッズ", "期待値", "ケリー", "金額"]
         if not rules:
-            return pd.DataFrame(columns=cols)
+            return pd.DataFrame(columns=cols), []
         g = pd.DataFrame({"horse_no": rows["horse_no"].astype(int).to_numpy(), "p_is_win": rows["p_win_bet"].to_numpy(),
                           "p_is_top3": rows["p_top3"].to_numpy(), "odds_win": rows["odds_win"].astype(float).to_numpy(),
                           "popularity": rows["popularity"].to_numpy()})
-        low = min(r["axis_ev"] for r in rules.values())
+        low = min([r["axis_ev"] for r in rules.values()] + [RESERVE["axis_ev"]])
         has_axis = ((g["p_is_win"] * g["odds_win"] >= low) & (g["odds_win"] <= 20) & (g["p_is_win"] >= 0.05)).any()
         odds: dict = {}
-        if has_axis and any(k != "単勝" for k in rules):
+        if has_axis:
             have = set(odds_rows["bet_type"]) if odds_rows is not None and len(odds_rows) else set()
-            need = [t for t, bt in ((2, "複勝"), (5, "ワイド"), (7, "三連複")) if bt in rules and bt not in have]
+            need = [t for t, bt in ((2, "複勝"), (5, "ワイド"), (7, "三連複"))
+                    if (bt in rules or bt == "複勝") and bt not in have]
             extra = pd.DataFrame(self.col.fetch_odds(race_id, need, cache=False)) if (need and live_odds) else None
             allr = pd.concat([x for x in (odds_rows, extra) if x is not None and len(x)], ignore_index=True)                 if (odds_rows is not None and len(odds_rows)) or (extra is not None and len(extra)) else None
             if allr is not None:
                 for bt, m in odds_from_rows(allr).items():
                     odds.update({(bt, c): v for c, v in m.items()})
+        reserve = [{**x, "推定確率": x.pop("確率")} for x in reserve_bets(g, odds)]
         b = pd.DataFrame(race_bets(g, odds, rules)).rename(columns={"確率": "推定確率"})
         if b.empty:
-            return pd.DataFrame(columns=cols)
+            return pd.DataFrame(columns=cols), reserve
         b["金額"] = int(market_win_rule(self.cfg)["stake"])
         order = {k: i for i, k in enumerate(rules)}
-        return b.sort_values(["券種", "期待値"], key=lambda s: s.map(order) if s.name == "券種" else -s)[cols]             .reset_index(drop=True)
+        b = b.sort_values(["券種", "期待値"], key=lambda s: s.map(order) if s.name == "券種" else -s)[cols]
+        return b.reset_index(drop=True), reserve
 
     def course_history(self, race: dict) -> pd.DataFrame:
         h = self.history
@@ -539,6 +545,7 @@ def to_summary(p: RacePrediction) -> dict:
         "n_bets": p.bet_summary.get("点数", 0),
         "avg_ev": p.bet_summary.get("平均期待値"),
         "basis": p.bet_summary.get("basis"),
+        "reserve": [{k: clean(v) for k, v in x.items()} for x in p.bet_summary.get("reserve", [])],
         "bets": records(p.bets),
         "horses": records(horses),
         "comments": {str(int(n)): c for n, c in zip(p.table["馬番"], p.table["根拠"])},

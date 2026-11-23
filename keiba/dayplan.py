@@ -25,7 +25,7 @@ def day_rule(cfg: dict) -> dict:
     return {"min_ev": float(mw.get("min_ev", 1.2)), "max_odds": float(mw.get("max_odds", 20)),
             "min_prob": float(mw.get("min_prob", 0.05)),
             "cap": float(dp.get("max_share_per_bet", 0.3)), "unit": int(dp.get("unit", 100)),
-            "watch_ev": float(dp.get("watch_min_ev", 0.9))}
+            "watch_ev": float(dp.get("watch_min_ev", 0.9)), "min_per_day": int(dp.get("min_per_day", 3))}
 
 
 def _label(race: dict) -> str:
@@ -97,17 +97,55 @@ def split_day(races: list[dict], rule: dict) -> tuple[pd.DataFrame, pd.DataFrame
 def _sort(b: pd.DataFrame) -> pd.DataFrame:
     if b.empty:
         return b.reset_index(drop=True)
-    return b.assign(_t=b["券種"].map(TYPE_ORDER).fillna(9)).sort_values(["発走", "レース", "_t", "買い目"])         .drop(columns="_t").reset_index(drop=True)
+    b = b.assign(_t=b["券種"].map(TYPE_ORDER).fillna(9)).sort_values(["発走", "レース", "_t", "買い目"])
+    return b.drop(columns="_t").reset_index(drop=True)
 
 
-def allocate_day(buys: pd.DataFrame, budget: float, rule: dict) -> pd.DataFrame:
+def day_reserves(races: list[dict]) -> pd.DataFrame:
+    """準候補の元（各レースの予想で作った複勝の一覧。keiba.multibet.reserve_bets）。"""
+    rows = []
+    for r in races:
+        race = r.get("race") or {}
+        if r.get("basis") != "market":
+            continue
+        names = {int(h["馬番"]): h.get("馬名") for h in (r.get("horses") or []) if h.get("馬番") is not None}
+        base = {"race_id": race.get("race_id"), "発走": race.get("start_time") or "", "レース": _label(race)}
+        for t in r.get("reserve") or []:
+            tp, to = float(t.get("推定確率") or 0), float(t.get("オッズ") or 0)
+            ax = int(t.get("軸") or t["買い目"])
+            rows.append({**base, "券種": t["券種"], "買い目": str(t["買い目"]), "馬番": ax, "馬名": names.get(ax, ""),
+                         "勝率": tp, "オッズ": to, "期待値": float(t.get("期待値") or tp * to),
+                         "ケリー": float(t.get("ケリー") or 0.0)})
+    return pd.DataFrame(rows, columns=BUY_COLUMNS)
+
+
+def allocate_day(buys: pd.DataFrame, budget: float, rule: dict, reserves: pd.DataFrame | None = None
+                 ) -> pd.DataFrame:
     """1日の予算を買い候補に配る。ケリーの割合で配り、1点は予算の cap まで、unit 円単位（最低 unit 円）。
 
     最低額を足すと予算を超えるときは、期待値の低い買い目から外す。
+    reserves を渡すと、買い候補が rule["min_per_day"] 点に届かない日に準候補（複勝・最低額）を足す。
+    区分列（買い候補 / 準候補）を付けて返す。
     """
     unit = rule["unit"]
+    main = _allocate_main(buys, budget, rule)
+    if reserves is None or reserves.empty or len(main) >= rule.get("min_per_day", 0) or budget < unit:
+        return main
+    have = set(zip(main["race_id"], main["券種"], main["買い目"]))
+    r = reserves[[(a, b, c) not in have for a, b, c in zip(reserves["race_id"], reserves["券種"], reserves["買い目"])]]
+    r = r.sort_values("期待値", ascending=False).drop_duplicates("race_id")
+    k = min(rule["min_per_day"] - len(main), int((budget - main["金額"].sum()) // unit))
+    if k <= 0 or r.empty:
+        return main
+    add = r.head(k).assign(金額=unit, 区分="準候補")
+    out = pd.concat([main, add], ignore_index=True)
+    return _sort(out)
+
+
+def _allocate_main(buys: pd.DataFrame, budget: float, rule: dict) -> pd.DataFrame:
+    unit = rule["unit"]
     if buys.empty or budget < unit:
-        return buys.iloc[0:0].assign(金額=pd.Series(dtype=int))
+        return buys.iloc[0:0].assign(金額=pd.Series(dtype=int), 区分=pd.Series(dtype=str))
     b = buys.copy()
     b = b.sort_values("期待値", ascending=False).reset_index(drop=True)
     while True:
@@ -118,6 +156,7 @@ def allocate_day(buys: pd.DataFrame, budget: float, rule: dict) -> pd.DataFrame:
             break
         b = b.iloc[:-1]
     b["金額"] = np.minimum(amt, int(budget // unit * unit))
+    b["区分"] = "買い候補"
     return _sort(b) if "券種" in b else b.sort_values(["発走", "レース", "馬番"]).reset_index(drop=True)
 
 

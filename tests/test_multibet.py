@@ -36,3 +36,18 @@ def test_year_bets_payout_and_stake():
     assert t.at["合計", "購入額"] == 100 * len(flat)
     day = stake(b, "day", budget=1000)
     assert day["金額"].sum() <= 1000 and (day["金額"] % 100 == 0).all()
+
+
+def test_reserve_and_topup_fill_thin_days():
+    from keiba.multibet import reserve_bets, topup
+    r = reserve_bets(race(), {("複勝", "1"): 2.0, ("複勝", "2"): 1.4})
+    assert [x["買い目"] for x in r] == ["1"]  # 2番は単勝期待値 0.6 で対象外
+    base = pd.DataFrame({"race_id": ["A"], "date": ["d1"], "券種": ["単勝"], "買い目": ["3"], "期待値": [1.3]})
+    res = pd.DataFrame({"race_id": ["A", "B", "B", "C"], "date": ["d1", "d1", "d1", "d2"],
+                        "券種": ["複勝"] * 4, "買い目": ["5", "1", "2", "4"], "期待値": [0.9, 0.95, 0.99, 0.8]})
+    t = topup(base, res, 3)
+    d1 = t[t["date"] == "d1"]
+    assert len(d1) == 3 and (d1["区分"] == "準候補").sum() == 2
+    assert set(d1.loc[d1["区分"] == "準候補", "race_id"]) == {"A", "B"}  # B は1点だけ（期待値の高い2番）
+    assert "2" in set(d1["買い目"]) and len(t[t["date"] == "d2"]) == 1
+    assert len(topup(base, res, 0)) == 1

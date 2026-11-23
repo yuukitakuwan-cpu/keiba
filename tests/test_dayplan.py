@@ -92,3 +92,19 @@ def test_split_day_uses_multi_type_tickets_and_settles_them():
     s = settle(plan, {"202605050604": {"pos": {2: 1, 1: 2}, "pay": pay}}).set_index("券種")
     assert s.at["単勝", "結果"] == "ハズレ" and s.at["ワイド", "結果"] == "的中"
     assert s.at["ワイド", "払戻"] == 310 * s.at["ワイド", "金額"] / 100
+
+
+def test_allocate_day_adds_reserves_on_thin_days():
+    from keiba.dayplan import day_reserves
+    rule = {**RULE, "min_per_day": 3}
+    r = race("202605050605", [(1, 0.30, 5.0), (2, 0.20, 4.5)])
+    r["reserve"] = [{"券種": "複勝", "買い目": "2", "軸": 2, "推定確率": 0.5, "オッズ": 1.9, "期待値": 0.95,
+                     "ケリー": 0.0}]
+    r2 = race("202605050606", [(1, 0.20, 4.5)])
+    r2["reserve"] = [{"券種": "複勝", "買い目": "1", "軸": 1, "推定確率": 0.45, "オッズ": 2.0, "期待値": 0.9,
+                      "ケリー": 0.0}]
+    buys, _, _ = split_day([r, r2], rule)
+    plan = allocate_day(buys, 10000, rule, day_reserves([r, r2]))
+    assert (plan["区分"] == "買い候補").sum() == 1 and (plan["区分"] == "準候補").sum() == 2
+    assert (plan.loc[plan["区分"] == "準候補", "金額"] == 100).all()
+    assert len(allocate_day(buys, 10000, {**rule, "min_per_day": 0}, day_reserves([r, r2]))) == 1

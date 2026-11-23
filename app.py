@@ -410,12 +410,13 @@ def day_job_panel() -> None:
 
 
 def _plan_history(files: dict, budget: float, rule: dict) -> pd.DataFrame:
-    from keiba.dayplan import allocate_day, settle, split_day
+    from keiba.dayplan import allocate_day, day_reserves, settle, split_day
     hist = []
     for d_, pth in sorted(files.items()):
         rs = json.loads(pth.read_text(encoding="utf-8"))["races"]
         b_, _, _ = split_day(rs, rule)
-        pl = settle(allocate_day(b_, budget, rule), race_results(tuple(x["race"].get("race_id") for x in rs)))
+        pl = settle(allocate_day(b_, budget, rule, day_reserves(rs)),
+                    race_results(tuple(x["race"].get("race_id") for x in rs)))
         fin = pl[pl["結果"] != "結果待ち"] if len(pl) else pl
         hist.append({"日付": d_, "買い": len(pl), "的中": int((fin["結果"] == "的中").sum()) if len(fin) else 0,
                      "購入額": int(fin["金額"].sum()) if len(fin) else 0,
@@ -424,7 +425,7 @@ def _plan_history(files: dict, budget: float, rule: dict) -> pd.DataFrame:
 
 
 with tab_today:
-    from keiba.dayplan import allocate_day, day_rule, settle, split_day
+    from keiba.dayplan import allocate_day, day_reserves, day_rule, settle, split_day
     rule = day_rule(CFG)
     files = prediction_files()
     today = dt.date.today()
@@ -459,13 +460,17 @@ with tab_today:
         data = json.loads(files[sel].read_text(encoding="utf-8"))
         races = data["races"]
         buys, watch, skips = split_day(races, rule)
-        plan = allocate_day(buys, day_budget, rule)
+        plan = allocate_day(buys, day_budget, rule, day_reserves(races))
+        if len(plan):
+            skips = skips[~skips["race_id"].isin(set(plan["race_id"]))]
         results = race_results(tuple(r["race"].get("race_id") for r in races))
         plan = settle(plan, results)
         spent = int(plan["金額"].sum()) if len(plan) else 0
         done = plan[plan["結果"] != "結果待ち"] if len(plan) else plan
         kpis = [("予算", f"{int(day_budget):,} 円"), ("使う額", f"{spent:,} 円"),
-                ("買い候補", f"{len(plan)} 点・{plan['race_id'].nunique() if len(plan) else 0} レース"),
+                ("買い候補", f"{int((plan['区分'] == '買い候補').sum()) if len(plan) else 0} 点"
+                            + (f"＋準候補 {int((plan['区分'] == '準候補').sum())}" if len(plan) and
+                               (plan["区分"] == "準候補").any() else "")),
                 ("見送り", f"{len(skips)} レース")]
         if len(done):
             back = float(done["払戻"].sum())
@@ -483,8 +488,8 @@ with tab_today:
         if plan.empty:
             st.success("この日は買い候補がありません。条件に届かないレースを見送るのも大切な戦略です。")
         else:
-            show = plan[["発走", "レース", "券種", "買い目", "馬番", "馬名", "勝率", "オッズ", "期待値", "金額", "結果",
-                         "払戻"]].rename(columns={"馬番": "軸", "馬名": "軸の馬", "勝率": "的中確率"}).copy()
+            show = plan[["発走", "レース", "区分", "券種", "買い目", "馬番", "馬名", "勝率", "オッズ", "期待値", "金額",
+                         "結果", "払戻"]].rename(columns={"馬番": "軸", "馬名": "軸の馬", "勝率": "的中確率"}).copy()
             show["的中確率"] = show["的中確率"] * 100
             st.dataframe(show, hide_index=True, use_container_width=True, column_config={
                 "的中確率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f 倍"),
@@ -494,6 +499,10 @@ with tab_today:
             st.caption("買い方：単勝の期待値が高い馬を軸に、単勝・複勝・ワイド（人気上位3頭へ）・三連複（人気上位2頭と）。"
                        "　内訳：" + "、".join(f"{k} {int(v['size'])}点 {int(v['sum']):,}円" for k, v in bt_sum.iterrows())
                        + "。複勝・ワイドのオッズは下限の値。")
+            if (plan["区分"] == "準候補").any():
+                st.caption(f"準候補：買い候補が{rule['min_per_day']}点に届かない日に、その日の複勝の期待値が高い馬を"
+                           f"最低額（{rule['unit']}円）で足したもの。過去の回収率は約95〜98%で、利益は見込めませんが損は小さい"
+                           "買い目です（config.yaml の day_plan.min_per_day で点数を変更、0 で足さない）。")
         wc, sc = st.columns(2)
         with wc:
             st.markdown(f"#### 注目（オッズ次第） {len(watch)} 頭")
@@ -684,13 +693,14 @@ def results_bets(path: str, mtime: float, year: int) -> pd.DataFrame:
     odds, pays = load_market(ENGINE, list(df["race_id"].unique()), COMBO_TYPES)
     names = df[["race_id", "venue", "race_no", "race_name"]].drop_duplicates("race_id")
     horse = df.set_index(["race_id", "horse_no"])["horse_name"]
-    b = year_bets(df, odds, pays).merge(names, on="race_id", how="left")
+    b = pd.concat([year_bets(df, odds, pays).assign(区分="買い候補"), year_bets(df, odds, pays, reserve=True)],
+                  ignore_index=True).merge(names, on="race_id", how="left")
     b["軸の馬"] = [f"{x} {horse.get((r, x), '')}" for r, x in zip(b["race_id"], b["軸"])]
     return b
 
 
 with tab_results:
-    from keiba.multibet import BET_TYPES, RULES, by_type, stake
+    from keiba.multibet import BET_TYPES, RULES, by_type, stake, topup
     from keiba.results import WF_PRED, monthly, race_table, summary
     RES_YEAR = 2026
     _wf = resolve_path(CFG, WF_PRED)
@@ -712,8 +722,14 @@ with tab_results:
             mode = c3.radio("金額", ["1点100円", "1日の予算で配分"], key="res_mode")
             bud = c4.number_input("1日の予算（円）", 1000, 1_000_000, 10000, 1000, key="res_budget",
                                   disabled=mode == "1点100円")
-            types = st.pills("買う券種", list(BET_TYPES), selection_mode="multi", default=list(BET_TYPES),
+            t1, t2 = st.columns([3, 2])
+            types = t1.pills("買う券種", list(BET_TYPES), selection_mode="multi", default=list(BET_TYPES),
                              key="res_types") or []
+            _mpd = int(((CFG.get("betting", {}) or {}).get("day_plan", {}) or {}).get("min_per_day", 3))
+            min_day = t2.segmented_control("1日の最低点数（足りない日は準候補で補う）", [0, 1, 2, 3],
+                                           default=_mpd if _mpd in (0, 1, 2, 3) else 3, key="res_min_day",
+                                           format_func=lambda x: "補わない" if x == 0 else f"{x}点")
+            min_day = 0 if min_day is None else int(min_day)
             with st.expander("買い方のルール"):
                 st.markdown("軸＝オッズ入りモデルで単勝の期待値が高い馬（オッズ20倍以下・勝率5%以上）。"
                             "相手は人気上位の馬に限ります。\n\n" +
@@ -727,7 +743,9 @@ with tab_results:
                 sel = sel[sel["venue"] == vsel]
             races = race_table(sel)
             allb = results_bets(str(_wf), _wf.stat().st_mtime, RES_YEAR)
-            ab = allb[allb["race_id"].isin(set(sel["race_id"])) & allb["券種"].isin(types)]
+            inr = allb["race_id"].isin(set(sel["race_id"]))
+            main_b = allb[inr & (allb["区分"] == "買い候補") & allb["券種"].isin(types)].drop(columns="区分")
+            ab = topup(main_b, allb[inr & (allb["区分"] == "準候補")], min_day)
             bets = stake(ab, "day" if mode != "1点100円" else "flat", 100, bud)
             sm = summary(races, bets)
 
@@ -747,6 +765,10 @@ with tab_results:
             if not bets.empty:
                 st.markdown("#### 券種ごとの収支")
                 bt = by_type(bets)
+                rv_ = bets[bets["区分"] == "準候補"]
+                if len(rv_):
+                    st.caption(f"うち準候補（複勝）{len(rv_)}点：購入 {rv_['金額'].sum():,.0f}円 → 払戻 "
+                               f"{rv_['払戻'].sum():,.0f}円（回収率 {rv_['払戻'].sum() / rv_['金額'].sum():.0%}）")
                 st.dataframe(bt, hide_index=True, use_container_width=True, column_config={
                     "購入額": YEN, "払戻": YEN, "収支": YEN,
                     "回収率": st.column_config.ProgressColumn(format="%.2f", min_value=0, max_value=2)})
@@ -778,7 +800,7 @@ with tab_results:
                 bv = pd.DataFrame({
                     "日付": pd.to_datetime(bets["date"]).dt.date,
                     "レース": bets["venue"].fillna("") + bets["race_no"].astype("Int64").astype(str) + "R",
-                    "レース名": bets["race_name"], "券種": bets["券種"], "買い目": bets["買い目"],
+                    "レース名": bets["race_name"], "区分": bets["区分"], "券種": bets["券種"], "買い目": bets["買い目"],
                     "軸の馬": bets["軸の馬"], "確率": bets["確率"] * 100, "オッズ": bets["オッズ"],
                     "期待値": bets["期待値"], "金額": bets["金額"], "払戻": bets["払戻"],
                     "結果": np.where(bets["払戻"] > 0, "的中", "ハズレ")})
