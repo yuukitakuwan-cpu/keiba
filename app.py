@@ -30,7 +30,7 @@ from keiba.constants import VENUES
 from keiba.stats import DIMENSIONS, FILTER_COLUMNS, apply_filters, summarize
 
 st.set_page_config(page_title="競馬予想", page_icon="🏇", layout="wide",
-                   initial_sidebar_state="auto")
+                   initial_sidebar_state="collapsed")
 
 # 配色：カテゴリ（青・オレンジ）と状態色（良い・注意・悪い）は役割を分けて使う
 BLUE, ORANGE = "#2a78d6", "#eb6834"
@@ -41,6 +41,21 @@ TARGET_ROI = 1.20  # 目標の回収率
 st.markdown("""
 <style>
 html, body, [class*="css"] {font-size: 16px;}
+/* 読みやすさ：日本語に合う書体・行間・十分なコントラスト */
+html, body, .stApp, .stMarkdown, button, input, textarea, select {
+  font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;}
+.stMarkdown p, .stMarkdown li {line-height: 1.7;}
+[data-testid="stCaptionContainer"], .stCaption {color: #4f4d48 !important; font-size: .88rem; line-height: 1.6;}
+h4 {margin-top: 1.4rem !important; padding-bottom: .25rem; border-bottom: 2px solid rgba(42,120,214,.25);}
+/* 数字は桁がそろう書体で */
+[data-testid="stMetricValue"], [data-testid="stDataFrame"] {font-variant-numeric: tabular-nums;}
+[data-testid="stMetricLabel"] p {font-size: .9rem; color: #4f4d48;}
+/* 結果の色（色だけに頼らず、文字でも分かるようにしてある） */
+.kpi.good {border-color: rgba(12,163,12,.55); background: rgba(12,163,12,.06);}
+.kpi.bad {border-color: rgba(208,59,59,.55); background: rgba(208,59,59,.05);}
+.kpi.good .kpi-v {color: #0a7d0a;} .kpi.bad .kpi-v {color: #b42f2f;}
+.next {border-left: 4px solid #2a78d6; background: rgba(42,120,214,.07); padding: .55rem .9rem; border-radius: .4rem;
+       margin: .3rem 0 .8rem; font-size: .95rem;}
 /* 上の固定ヘッダー（約3.75rem）にタブが隠れないように */
 .block-container {padding-top: 4.5rem; padding-left: 1.2rem; padding-right: 1.2rem; max-width: 1280px;}
 .stTabs [data-baseweb="tab"] p {font-size: 1rem; font-weight: 600;}
@@ -50,7 +65,7 @@ html, body, [class*="css"] {font-size: 16px;}
 .rc-head {display:flex; align-items:baseline; gap:.5rem; flex-wrap:wrap; margin-bottom:.15rem;}
 .rc-no {font-size:1.35rem; font-weight:700;}
 .rc-name {font-size:1.05rem; font-weight:600;}
-.rc-sub {color:var(--rc-muted, #6b6a66); font-size:.85rem; margin-bottom:.4rem;}
+.rc-sub {color:var(--rc-muted, #4f4d48); font-size:.88rem; margin-bottom:.4rem;}
 .badge {display:inline-block; padding:.15rem .6rem; border-radius:999px; font-size:.85rem; font-weight:700;
         line-height:1.5; white-space:nowrap;}
 .b-buy  {background:#0ca30c; color:#fff;}
@@ -59,10 +74,10 @@ html, body, [class*="css"] {font-size: 16px;}
 .b-bad  {background:#d03b3b; color:#fff;}
 .marks {font-size:.98rem; line-height:1.7;}
 .marks b {display:inline-block; width:1.3rem;}
-.kpi-note {font-size:.8rem; color:#6b6a66;}
+.kpi-note {font-size:.85rem; color:#4f4d48;}
 .kpis {display:grid; grid-template-columns:repeat(4, 1fr); gap:.6rem; margin:.4rem 0 .6rem;}
 .kpi {border:1px solid rgba(137,135,129,.25); border-radius:.6rem; padding:.5rem .8rem;}
-.kpi-l {font-size:.8rem; color:#6b6a66;}
+.kpi-l {font-size:.85rem; color:#4f4d48;}
 .kpi-v {font-size:1.5rem; font-weight:700; font-variant-numeric:tabular-nums;}
 .bets {margin:.2rem 0 .4rem; font-size:.95rem;}
 .bets > div {display:flex; align-items:baseline; gap:.3rem; padding:.3rem 0;
@@ -98,7 +113,9 @@ html, body, [class*="css"] {font-size: 16px;}
 .res-line {font-size:.9rem; margin:.2rem 0;}
 .res-line b {display:inline-block; min-width:1.6rem; text-align:center; border-radius:.2rem; padding:0 .25rem;
              background:rgba(137,135,129,.18); margin-right:.15rem;}
+.sp {height: 1.75rem;}
 @media (max-width: 640px) {
+  .sp {display: none;}
   html, body, [class*="css"] {font-size: 15px;}
   .block-container {padding-left: .6rem; padding-right: .6rem;}
   .kpis {grid-template-columns:repeat(2, 1fr);}
@@ -317,17 +334,14 @@ def prediction_files() -> dict[str, Path]:
 with st.sidebar:
     st.markdown("## 🏇 競馬予想")
     if CFG.get("betting", {}).get("strategy", "market_win") == "market_win":
-        _mw = CFG.get("betting", {}).get("market_win", {}) or {}
         budget = 10000
-        st.caption(f"買い方：オッズ入りモデルで単勝の期待値が高い馬（{_mw.get('max_odds', 20)} 倍以下）を軸に、"
-                   "単勝・複勝・ワイド・三連複を買う。金額は『今日の予想』で入れた"
-                   "1日の予算から自動で配分（config.yaml の betting で変更）")
     else:
         budget = st.number_input("1レースの予算（円）", 1000, 1_000_000, 10000, step=1000,
                                  help="買い目の金額は 1/4 ケリーで配分します。1レースで使うのは最大で予算の半分です。")
 
-    st.markdown("#### モデルの調子")
     meta = model_meta()
+    s = db_status()
+    st.markdown("#### 状態")
     if meta is None:
         st.markdown(badge("! モデルなし", "warn"), unsafe_allow_html=True)
         st.caption("『データ・モデル』で学習してください。")
@@ -336,33 +350,37 @@ with st.sidebar:
         ll, mk, a = m.get("logloss_win"), m.get("logloss_win_market"), meta.get("market_alpha")
         mm = m.get("market_model") or {}
         if mm.get("logloss_win") is not None and mm["logloss_win"] < mm.get("logloss_win_market", 0):
-            st.markdown(badge("✓ オッズ入りモデルは市場より良い", "buy"), unsafe_allow_html=True)
-            st.caption(f"勝率の誤差 {mm['logloss_win']:.4f}（オッズだけ {mm['logloss_win_market']:.4f}）。"
-                       "差はわずかなので、買い候補は約10レースに1回です。")
+            st.markdown(badge("✓ 予想は使える状態", "buy"), unsafe_allow_html=True)
         elif ll is not None and mk is not None and ll < mk:
-            st.markdown(badge("✓ 市場より良い", "buy"), unsafe_allow_html=True)
+            st.markdown(badge("✓ 予想は使える状態", "buy"), unsafe_allow_html=True)
         elif a:
-            st.markdown(badge("△ 市場と合成で有効", "warn"), unsafe_allow_html=True)
+            st.markdown(badge("△ 市場と合わせて使う状態", "warn"), unsafe_allow_html=True)
         else:
             st.markdown(badge("✕ 市場に負けている", "bad"), unsafe_allow_html=True)
-            st.caption("今はオッズ以上の情報を持てていないため、買い候補はほとんど出ません。データが増えたら学習し直してください。")
-        st.caption(f"版 {meta['version']}｜データ 〜{meta.get('data_until')}｜合成比率 α={a}")
-        if m.get("top1_win_hit") is not None:
-            st.caption(f"検証：◎の勝率 {m['top1_win_hit']:.0%}（1番人気 {m.get('fav_win_hit') or 0:.0%}）")
-        o, om = m.get("order_blend") or m.get("order") or {}, m.get("order_market") or {}
-        if o:
-            st.caption(f"着順の一致度：順位相関 {o['spearman']:.3f}（人気順 {om.get('spearman', float('nan')):.3f}）・"
-                       f"上位3頭の的中 {o['top3_overlap']:.0%}（人気順 {om.get('top3_overlap', float('nan')):.0%}）")
+            st.caption("今はオッズ以上の情報を持てていないため、買い候補はほとんど出ません。")
+        st.caption(f"モデル：{meta.get('data_until')} までのデータで学習")
+    st.caption(f"データ：{s['last'] or '-'} のレースまで")
+    st.caption("買い方：単勝で狙い目の馬を軸に、単勝・複勝・ワイド・三連複。金額は『今日の予想』の予算から自動で配分。")
 
-    st.markdown("#### データ")
-    s = db_status()
-    st.caption(f"{int(s['races']):,} レース（{s['first'] or '-'} 〜 {s['last'] or '-'}）")
-    hd, h = int(s["horses_detail"]), int(s["horses"])
-    st.progress(hd / h if h else 0.0, text=f"馬の詳細 {hd:,} / {h:,}")
-    st.caption(f"確定オッズのあるレース {int(s['odds_races']):,}")
-    if st.button("表示を更新", use_container_width=True):
-        db_status.clear()
-        st.rerun()
+    with st.expander("詳しい数字"):
+        if meta is not None:
+            if mm.get("logloss_win") is not None:
+                st.caption(f"勝率の誤差 {mm['logloss_win']:.4f}（オッズだけ {mm.get('logloss_win_market', 0):.4f}）。"
+                           "小さいほど正確。差はわずかなので、買い候補は約10レースに1回です。")
+            st.caption(f"版 {meta['version']}｜合成比率 α={a}")
+            if m.get("top1_win_hit") is not None:
+                st.caption(f"検証：◎の勝率 {m['top1_win_hit']:.0%}（1番人気 {m.get('fav_win_hit') or 0:.0%}）")
+            o, om = m.get("order_blend") or m.get("order") or {}, m.get("order_market") or {}
+            if o:
+                st.caption(f"着順の一致度：順位相関 {o['spearman']:.3f}（人気順 {om.get('spearman', float('nan')):.3f}）・"
+                           f"上位3頭の的中 {o['top3_overlap']:.0%}（人気順 {om.get('top3_overlap', float('nan')):.0%}）")
+        st.caption(f"{int(s['races']):,} レース（{s['first'] or '-'} 〜 {s['last'] or '-'}）")
+        hd, h = int(s["horses_detail"]), int(s["horses"])
+        st.progress(hd / h if h else 0.0, text=f"馬の詳細 {hd:,} / {h:,}")
+        st.caption(f"確定オッズのあるレース {int(s['odds_races']):,}")
+        if st.button("表示を更新", use_container_width=True):
+            db_status.clear()
+            st.rerun()
 
 tab_today, tab_race, tab_dutch, tab_results, tab_goal, tab_stats, tab_data = st.tabs(
     ["📋 今日の予想", "🔍 レース詳細", "🧮 損しない買い方", "🏁 レース結果", "🎯 成績と目標", "📊 データ分析",
@@ -440,8 +458,8 @@ with tab_today:
                                       f"{rule['cap']:.0%}まで、{rule['unit']}円単位）。買い候補が少ない日は使い切りません。")
     sel = str(sel_date)
     have = sel in files
-    c3.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
-    c4.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+    c3.markdown("<div class='sp'></div>", unsafe_allow_html=True)
+    c4.markdown("<div class='sp'></div>", unsafe_allow_html=True)
     busy = _job_running()
     if c3.button("予想を作る" if not have else "作り直す", type="primary" if not have else "secondary",
                  use_container_width=True, disabled=busy,
@@ -449,6 +467,7 @@ with tab_today:
         start_day_job(["auto-predict", "--date", sel, "--budget", str(int(day_budget)), "--no-results"])
         st.rerun()
     if c4.button("オッズを更新", use_container_width=True, disabled=busy or not have,
+                 type="primary" if have else "secondary",
                  help="オッズだけ取り直して、買い候補と配分を判断し直します（1〜2分）。"):
         start_day_job(["day-refresh", "--date", sel, "--budget", str(int(day_budget))])
         st.rerun()
@@ -473,12 +492,25 @@ with tab_today:
                             + (f"＋準候補 {int((plan['区分'] == '準候補').sum())}" if len(plan) and
                                (plan["区分"] == "準候補").any() else "")),
                 ("見送り", f"{len(skips)} レース")]
+        tone = [""] * 4
         if len(done):
             back = float(done["払戻"].sum())
-            kpis[3] = ("結果（確定分）", f"{back:,.0f} 円・{back / done['金額'].sum():.0%}")
+            gain = back - float(done["金額"].sum())
+            kpis[3] = ("結果（確定分）", f"{gain:+,.0f} 円（{back / done['金額'].sum():.0%}）")
+            tone[3] = " good" if gain >= 0 else " bad"
         st.markdown('<div class="kpis">' + "".join(
-            f'<div class="kpi"><div class="kpi-l">{k}</div><div class="kpi-v">{v}</div></div>' for k, v in kpis)
-            + "</div>", unsafe_allow_html=True)
+            f'<div class="kpi{t}"><div class="kpi-l">{k}</div><div class="kpi-v">{v}</div></div>'
+            for (k, v), t in zip(kpis, tone)) + "</div>", unsafe_allow_html=True)
+        # 次にすること（迷わないように1行で）
+        waiting = int((plan["結果"] == "結果待ち").sum()) if len(plan) else 0
+        if plan.empty:
+            nxt = "買い候補はありません。締切前に『オッズを更新』すると出ることがあります。下の「注目」も確認してください。"
+        elif waiting:
+            nxt = (f"買う前に『オッズを更新』→ 下の「買い候補」{waiting}点を発走の早い順に購入"
+                   f"（合計 {int(plan.loc[plan['結果'] == '結果待ち', '金額'].sum()):,} 円）。")
+        else:
+            nxt = "この日のレースはすべて結果が出ました。答え合わせは下の表とレースごとの予想で確認できます。"
+        st.markdown(f'<div class="next">▶ {nxt}</div>', unsafe_allow_html=True)
         odds_at = sorted({str(r.get("odds_status") or "").split("（")[1][:11]
                           for r in races if "（" in str(r.get("odds_status") or "")})
         st.caption(f"予想 {data.get('created_at', '-').replace('T', ' ')}｜モデル {data.get('model')}｜"
@@ -489,35 +521,41 @@ with tab_today:
         if plan.empty:
             st.success("この日は買い候補がありません。条件に届かないレースを見送るのも大切な戦略です。")
         else:
-            show = plan[["発走", "レース", "区分", "券種", "買い目", "馬番", "馬名", "勝率", "オッズ", "期待値", "金額",
-                         "結果", "払戻"]].rename(columns={"馬番": "軸", "馬名": "軸の馬", "勝率": "的中確率"}).copy()
-            show["的中確率"] = show["的中確率"] * 100
+            show = pd.DataFrame({
+                "発走": plan["発走"], "レース": plan["レース"],
+                "券種": plan["券種"] + np.where(plan["区分"] == "準候補", "（準）", ""),
+                "買い目": plan["買い目"].astype(str).str.replace("-", "－"), "軸の馬": plan["馬名"],
+                "金額": plan["金額"], "オッズ": plan["オッズ"],
+                "結果": plan["結果"].map({"的中": "✅ 的中", "ハズレ": "－ ハズレ", "結果待ち": "⏳ 結果待ち"}),
+                "払戻": plan["払戻"]})
             st.dataframe(show, hide_index=True, use_container_width=True, column_config={
-                "的中確率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f 倍"),
-                "期待値": st.column_config.NumberColumn(format="%.2f", help="的中確率×オッズ"),
-                "金額": YEN, "払戻": YEN})
-            bt_sum = plan.groupby("券種", sort=False)["金額"].agg(["size", "sum"])
-            st.caption("買い方：単勝の期待値が高い馬を軸に、単勝・複勝・ワイド（人気上位3頭へ）・三連複（人気上位2頭と）。"
-                       "　内訳：" + "、".join(f"{k} {int(v['size'])}点 {int(v['sum']):,}円" for k, v in bt_sum.iterrows())
-                       + "。複勝・ワイドのオッズは下限の値。")
-            if (plan["区分"] == "準候補").any():
-                _rtp = plan.loc[plan["区分"] == "準候補", "券種"].iloc[0]
-                st.caption(f"準候補：買い候補が{rule['min_per_day']}点に届かない日に、その日の{_rtp}で期待値が高い買い目を"
-                           f"最低額（{rule['unit']}円）で足したもの。利益を狙う買い目ではなく、年によって結果が大きくぶれます"
-                           "（config.yaml の day_plan で点数・券種を変更、min_per_day を 0 で足さない）。")
-        wc, sc = st.columns(2)
-        with wc:
-            st.markdown(f"#### 注目（オッズ次第） {len(watch)} 頭")
-            if watch.empty:
-                st.caption("ありません。")
-            else:
-                st.dataframe(watch[["発走", "レース", "馬番", "馬名", "今のオッズ", "買いになるオッズ"]],
-                             hide_index=True, use_container_width=True, column_config={
-                                 "今のオッズ": st.column_config.NumberColumn(format="%.1f 倍"),
-                                 "買いになるオッズ": st.column_config.NumberColumn(format="%.1f 倍以上")})
-                st.caption("締切前にオッズがこの倍率以上になっていたら買い候補になります。")
-        with sc:
-            st.markdown(f"#### 見送り {len(skips)} レース")
+                "オッズ": st.column_config.NumberColumn(format="%.1f 倍"), "金額": YEN, "払戻": YEN,
+                "券種": st.column_config.TextColumn(help="（準）＝準候補。買い候補が少ない日に最低額で足した買い目")})
+            with st.expander("この表の見方・買い方の説明・詳しい数字"):
+                bt_sum = plan.groupby("券種", sort=False)["金額"].agg(["size", "sum"])
+                st.markdown("\n".join([
+                    "- **買い方**：単勝で狙い目の馬（軸）を決め、単勝・複勝・ワイド（人気上位3頭へ）・"
+                    "三連複（人気上位2頭と）を買います。",
+                    "- **内訳**：" + "、".join(f"{k} {int(v['size'])}点 {int(v['sum']):,}円"
+                                              for k, v in bt_sum.iterrows()),
+                    "- **（準）準候補**：買い候補が少ない日に、最低額で足した買い目。利益を狙うものではなく、"
+                    "年によって結果が大きくぶれます（config.yaml の day_plan で変更）。",
+                    "- 複勝・ワイドのオッズは下限の値です。"]))
+                det = plan[["発走", "レース", "区分", "券種", "買い目", "馬番", "勝率", "期待値"]].rename(
+                    columns={"馬番": "軸", "勝率": "的中確率"}).copy()
+                det["的中確率"] = det["的中確率"] * 100
+                st.dataframe(det, hide_index=True, use_container_width=True, column_config={
+                    "的中確率": PCT, "期待値": st.column_config.NumberColumn(format="%.2f", help="的中確率×オッズ")})
+        st.markdown(f"#### 注目（オッズ次第） {len(watch)} 頭")
+        if watch.empty:
+            st.caption("ありません。")
+        else:
+            st.caption("締切前にオッズが「買いになるオッズ」以上になっていたら、買い候補になります。")
+            st.dataframe(watch[["発走", "レース", "馬番", "馬名", "今のオッズ", "買いになるオッズ"]],
+                         hide_index=True, use_container_width=True, column_config={
+                             "今のオッズ": st.column_config.NumberColumn(format="%.1f 倍"),
+                             "買いになるオッズ": st.column_config.NumberColumn(format="%.1f 倍以上")})
+        with st.expander(f"見送り {len(skips)} レース（理由つき）"):
             st.dataframe(skips[["発走", "レース", "レース名", "理由"]], hide_index=True, use_container_width=True,
                          height=min(400, 38 + 35 * max(1, len(skips))))
 
@@ -611,7 +649,7 @@ with tab_race:
     pdate = c1.date_input("日付", nxt, key="p_date")
     venue = c2.selectbox("競馬場", list(VENUES.values()), index=4)
     rno = c3.number_input("R", 1, 12, 11)
-    c4.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+    c4.markdown("<div class='sp'></div>", unsafe_allow_html=True)
     if c4.button("予想する", type="primary", use_container_width=True):
         try:
             pr = predictor()
@@ -709,7 +747,7 @@ with tab_dutch:
                          disabled=btype in ("単勝", "複勝"))
         dbudget = e3.number_input("資金（円）", 100, 10_000_000, 3000, 100, key="dt_budget")
         lives = st.session_state.setdefault("dt_live", {})
-        e4.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+        e4.markdown("<div class='sp'></div>", unsafe_allow_html=True)
         if e4.button(f"{btype}の最新オッズを取得", use_container_width=True, key="dt_fetch",
                      help="このレース・この券種の最新オッズを取ります（数秒）"):
             from keiba.collect import Collector
