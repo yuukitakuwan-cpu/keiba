@@ -51,3 +51,12 @@ def test_reserve_and_topup_fill_thin_days():
     assert set(d1.loc[d1["区分"] == "準候補", "race_id"]) == {"A", "B"}  # B は1点だけ（期待値の高い2番）
     assert "2" in set(d1["買い目"]) and len(t[t["date"] == "d2"]) == 1
     assert len(topup(base, res, 0)) == 1
+
+
+def test_reserve_bets_other_types():
+    from keiba.multibet import reserve_bets
+    odds = {("ワイド", "1-2"): 3.0, ("ワイド", "1-3"): 4.0, ("三連複", "1-2-3"): 6.0, ("複勝", "1"): 2.0}
+    w = reserve_bets(race(), odds, "ワイド")
+    assert {x["券種"] for x in w} == {"ワイド"} and {x["買い目"] for x in w} == {"1-2", "1-3"}
+    assert [x["買い目"] for x in reserve_bets(race(), odds, "三連複")] == ["1-2-3"]
+    assert sorted(x["買い目"] for x in reserve_bets(race(), odds, "単勝")) == ["1", "3"]  # 3番も単勝期待値0.875

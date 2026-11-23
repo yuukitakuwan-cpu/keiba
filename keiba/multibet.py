@@ -89,7 +89,7 @@ def race_bets(g: pd.DataFrame, odds: dict, rules: dict = RULES) -> list[dict]:
 
 
 def year_bets(df: pd.DataFrame, odds: pd.DataFrame, pays: pd.DataFrame, rules: dict = RULES,
-              reserve: bool = False) -> pd.DataFrame:
+              reserve: bool | str = False) -> pd.DataFrame:
     """その年の予想（1頭1行）と確定オッズ・払戻 → 買い目（1点100円）と払戻。reserve=True なら準候補の元（複勝）。"""
     ob = {k: {(b, c): float(v) for b, c, v in zip(x["bet_type"], x["combination"], x["odds"]) if pd.notna(v)}
           for k, x in odds.groupby("race_id")} if len(odds) else {}
@@ -102,7 +102,8 @@ def year_bets(df: pd.DataFrame, odds: pd.DataFrame, pays: pd.DataFrame, rules: d
             continue
         found = race_bets(g, ob.get(rid, {}), rules)
         if reserve:
-            found = [{**b, "区分": "準候補"} for b in reserve_bets(g, ob.get(rid, {}))]
+            rt = reserve if isinstance(reserve, str) else RESERVE["券種"]
+            found = [{**b, "区分": "準候補"} for b in reserve_bets(g, ob.get(rid, {}), rt)]
         for b in found:
             rows.append({"race_id": rid, "date": g["date"].iloc[0], **b,
                          "払戻倍率": pb[rid].get((b["券種"], b["買い目"]), 0.0) / 100})
@@ -157,37 +158,26 @@ def by_type(bets: pd.DataFrame) -> pd.DataFrame:
 
 
 # ------------------------------------------------------------------ 準候補（1日の最低点数を満たすための補充）
-# 買い候補が1日 min_per_day 点に届かない日は、その日の「複勝の期待値が一番高い馬」から補う（1レース1点・最低額）。
-# 2019〜2024年で補充した分だけの回収率は約95%、2025年は約98%（利益は見込めないが、損は小さい）。
-# 単勝・ワイド・三連複で補うと 16〜70% と大きく下がったため、複勝だけにしている。
-RESERVE = {"axis_ev": 0.85, "券種": "複勝"}
+# 買い候補が1日 min_per_day 点に届かない日は、その日の「準候補の券種で期待値が一番高い買い目」から補う
+# （1レース1点・最低額）。軸は単勝期待値 0.85 以上の馬、相手は人気上位（ワイド3頭・三連複2頭）。
+# 補った分だけの回収率（1日3点まで補う、2019〜2026年の8年・各約260点）：
+#   ワイド 約116%（100%超えは8年中3年。2023・2025年の当たりが大きく、ほかの年は0〜63%）
+#   複勝 約92%（100%超えは2年。ぶれは小さい）、三連複 約46%、単勝 約43%
+RESERVE = {"axis_ev": 0.85, "券種": "ワイド"}
+RESERVE_TYPES = ("ワイド", "複勝", "三連複", "単勝")
 
 
-def reserve_bets(g: pd.DataFrame, odds: dict) -> list[dict]:
-    """準候補の元：単勝期待値 0.85 以上（20倍以下・勝率5%以上）の馬の複勝。期待値の下限は付けない。"""
-    g = g[g["odds_win"] > 0]
-    if g.empty:
+def reserve_bets(g: pd.DataFrame, odds: dict, bet_type: str = "複勝") -> list[dict]:
+    """準候補の元：単勝期待値 0.85 以上（20倍以下・勝率5%以上）の馬を軸にした bet_type の買い目。期待値の下限は付けない。"""
+    if bet_type not in RULES:
         return []
-    ev_w = g["p_is_win"] * g["odds_win"]
-    c = g[(ev_w >= RESERVE["axis_ev"]) & (g["odds_win"] <= MAX_ODDS) & (g["p_is_win"] >= MIN_PROB)]
-    if c.empty:
-        return []
-    t = harville_tables(dict(zip(g["horse_no"].astype(int), g["p_is_win"])))
-    out = []
-    for _, a in c.iterrows():
-        x = int(a["horse_no"])
-        o = odds.get(("複勝", str(x)))
-        if not o:
-            continue
-        p = 0.5 * float(a["p_is_top3"]) + 0.5 * t["複勝(H)"][str(x)]
-        out.append({"券種": "複勝", "買い目": str(x), "軸": x, "確率": p, "オッズ": float(o), "期待値": p * o,
-                    "ケリー": kelly_fraction(p, float(o))})
-    return out
+    loose = {bet_type: {**RULES[bet_type], "axis_ev": RESERVE["axis_ev"], "min_ev": 0.0}}
+    return race_bets(g, odds, loose)
 
 
 def topup(bets: pd.DataFrame, reserves: pd.DataFrame, n: int, day_col: str = "date",
           race_col: str = "race_id") -> pd.DataFrame:
-    """1日の買い候補が n 点に届かない日に、準候補（複勝の期待値が高い順・1レース1点）を足す。区分列を付けて返す。"""
+    """1日の買い候補が n 点に届かない日に、準候補（期待値が高い順・1レース1点）を足す。区分列を付けて返す。"""
     b = bets.assign(区分="買い候補")
     if n <= 0 or reserves is None or reserves.empty:
         return b

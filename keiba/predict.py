@@ -278,6 +278,16 @@ class Predictor:
         t = (self.cfg.get("betting", {}) or {}).get("bet_types")
         return tuple(x for x in (t or BET_TYPES) if x in BET_TYPES)
 
+    @property
+    def reserve_type(self) -> str | None:
+        """準候補の券種（config の betting.day_plan.reserve_type。補わない設定なら None）。"""
+        from .multibet import RESERVE, RESERVE_TYPES
+        dp = (self.cfg.get("betting", {}) or {}).get("day_plan", {}) or {}
+        if int(dp.get("min_per_day", 3)) <= 0:
+            return None
+        t = dp.get("reserve_type", RESERVE["券種"])
+        return t if t in RESERVE_TYPES else RESERVE["券種"]
+
     def _multi_bets(self, race_id: str, rows: pd.DataFrame, odds_rows: pd.DataFrame | None,
                     live_odds: bool) -> tuple[pd.DataFrame, list[dict]]:
         """単勝の期待値が高い馬（軸）から、単勝・複勝・ワイド・三連複の買い目を作る（keiba.multibet）。
@@ -293,19 +303,20 @@ class Predictor:
         g = pd.DataFrame({"horse_no": rows["horse_no"].astype(int).to_numpy(), "p_is_win": rows["p_win_bet"].to_numpy(),
                           "p_is_top3": rows["p_top3"].to_numpy(), "odds_win": rows["odds_win"].astype(float).to_numpy(),
                           "popularity": rows["popularity"].to_numpy()})
-        low = min([r["axis_ev"] for r in rules.values()] + [RESERVE["axis_ev"]])
+        rtype = self.reserve_type
+        low = min([r["axis_ev"] for r in rules.values()] + ([RESERVE["axis_ev"]] if rtype else []))
         has_axis = ((g["p_is_win"] * g["odds_win"] >= low) & (g["odds_win"] <= 20) & (g["p_is_win"] >= 0.05)).any()
         odds: dict = {}
         if has_axis:
             have = set(odds_rows["bet_type"]) if odds_rows is not None and len(odds_rows) else set()
             need = [t for t, bt in ((2, "複勝"), (5, "ワイド"), (7, "三連複"))
-                    if (bt in rules or bt == "複勝") and bt not in have]
+                    if (bt in rules or bt == rtype) and bt not in have]
             extra = pd.DataFrame(self.col.fetch_odds(race_id, need, cache=False)) if (need and live_odds) else None
             allr = pd.concat([x for x in (odds_rows, extra) if x is not None and len(x)], ignore_index=True)                 if (odds_rows is not None and len(odds_rows)) or (extra is not None and len(extra)) else None
             if allr is not None:
                 for bt, m in odds_from_rows(allr).items():
                     odds.update({(bt, c): v for c, v in m.items()})
-        reserve = [{**x, "推定確率": x.pop("確率")} for x in reserve_bets(g, odds)]
+        reserve = [{**x, "推定確率": x.pop("確率")} for x in reserve_bets(g, odds, rtype)] if rtype else []
         b = pd.DataFrame(race_bets(g, odds, rules)).rename(columns={"確率": "推定確率"})
         if b.empty:
             return pd.DataFrame(columns=cols), reserve
