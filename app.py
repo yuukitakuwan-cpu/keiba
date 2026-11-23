@@ -364,8 +364,9 @@ with st.sidebar:
         db_status.clear()
         st.rerun()
 
-tab_today, tab_race, tab_results, tab_goal, tab_stats, tab_data = st.tabs(
-    ["📋 今日の予想", "🔍 レース詳細", "🏁 レース結果", "🎯 成績と目標", "📊 データ分析", "⚙️ データ・モデル"])
+tab_today, tab_race, tab_dutch, tab_results, tab_goal, tab_stats, tab_data = st.tabs(
+    ["📋 今日の予想", "🔍 レース詳細", "🧮 損しない買い方", "🏁 レース結果", "🎯 成績と目標", "📊 データ分析",
+     "⚙️ データ・モデル"])
 
 # ======================================================================= 今日の予想
 def _job_running() -> bool:
@@ -500,9 +501,10 @@ with tab_today:
                        "　内訳：" + "、".join(f"{k} {int(v['size'])}点 {int(v['sum']):,}円" for k, v in bt_sum.iterrows())
                        + "。複勝・ワイドのオッズは下限の値。")
             if (plan["区分"] == "準候補").any():
-                st.caption(f"準候補：買い候補が{rule['min_per_day']}点に届かない日に、その日の複勝の期待値が高い馬を"
-                           f"最低額（{rule['unit']}円）で足したもの。過去の回収率は約95〜98%で、利益は見込めませんが損は小さい"
-                           "買い目です（config.yaml の day_plan.min_per_day で点数を変更、0 で足さない）。")
+                _rtp = plan.loc[plan["区分"] == "準候補", "券種"].iloc[0]
+                st.caption(f"準候補：買い候補が{rule['min_per_day']}点に届かない日に、その日の{_rtp}で期待値が高い買い目を"
+                           f"最低額（{rule['unit']}円）で足したもの。利益を狙う買い目ではなく、年によって結果が大きくぶれます"
+                           "（config.yaml の day_plan で点数・券種を変更、min_per_day を 0 で足さない）。")
         wc, sc = st.columns(2)
         with wc:
             st.markdown(f"#### 注目（オッズ次第） {len(watch)} 頭")
@@ -676,6 +678,130 @@ with tab_race:
                 st.write(f"- 穴馬候補 {h['馬番']} {h['馬名']}（{h['人気']}番人気）：{h['理由']}")
         st.caption("期待値＝推定確率×オッズ。複勝・ワイドは下限オッズで計算。組み合わせの確率は推定勝率から Harville 法で計算。")
 
+# ======================================================================= 損しない買い方
+with tab_dutch:
+    from keiba.dutch import (EXCLUSIVE, ORDERED, TYPE_CODE, combo_prob, drop_to_profit, dutch, make_combos,
+                             summary as dutch_summary)
+    st.caption("本命・対抗・穴を選んで資金を入れると、買い目のどれが当たっても払戻がほぼ同じになるように金額を分けます"
+               "（オッズに反比例して配る「ダッチング」）。買い目が1つも当たらなければ資金はなくなります。")
+    dfiles = prediction_files()
+    if not dfiles:
+        st.info("予想ファイルがありません。『今日の予想』で予想を作ると、ここでレースを選べます。")
+    else:
+        d1, d2 = st.columns([1.2, 3])
+        dd = d1.selectbox("開催日", sorted(dfiles, reverse=True), key="dt_date")
+        draces = json.loads(dfiles[dd].read_text(encoding="utf-8"))["races"]
+        draces.sort(key=lambda r: (r["race"].get("start_time") or "99:99", r["race"].get("venue") or ""))
+        dlabels = {r["race"]["race_id"]: f'{r["race"].get("start_time") or ""} {r["race"].get("venue", "")}'
+                                         f'{r["race"].get("race_no", "")}R {r["race"].get("race_name") or ""}'
+                   for r in draces}
+        drid = d2.selectbox("レース", list(dlabels), format_func=dlabels.get, key="dt_race")
+        dr = next(r for r in draces if r["race"]["race_id"] == drid)
+        hs = pd.DataFrame(dr["horses"])
+        hs["馬番"] = hs["馬番"].astype(int)
+        names = {int(n): f"{int(n)} {m}" for n, m in zip(hs["馬番"], hs["馬名"])}
+        win_file = {int(n): float(o) for n, o in zip(hs["馬番"], hs["単勝オッズ"]) if pd.notna(o)}
+
+        e1, e2, e3, e4 = st.columns([3.2, 1.3, 1.2, 1.5])
+        btype = e1.radio("券種", list(TYPE_CODE), horizontal=True, key="dt_type")
+        dmode = e2.radio("買い方", ["ボックス", "本命を軸に流す"], key="dt_mode",
+                         help="ボックス：選んだ馬の全組み合わせ。軸流し：本命を必ず含む組み合わせ（馬単・三連単は本命1着固定）",
+                         disabled=btype in ("単勝", "複勝"))
+        dbudget = e3.number_input("資金（円）", 100, 10_000_000, 3000, 100, key="dt_budget")
+        lives = st.session_state.setdefault("dt_live", {})
+        e4.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+        if e4.button(f"{btype}の最新オッズを取得", use_container_width=True, key="dt_fetch",
+                     help="このレース・この券種の最新オッズを取ります（数秒）"):
+            from keiba.collect import Collector
+            with st.spinner("オッズを取得しています…"):
+                rows = Collector(CFG).fetch_odds(drid, (TYPE_CODE[btype],), cache=False)
+            got = {x["combination"]: float(x["odds"]) for x in rows if x.get("odds")}
+            if got:
+                lives[(drid, btype)] = {"odds": got, "at": str(rows[0].get("official_datetime") or "")[5:16]}
+            else:
+                st.warning("オッズを取得できませんでした（発売前か、取得の回数上限の可能性があります）。")
+        live = lives.get((drid, btype))
+        if live:
+            omap, src = live["odds"], f"最新オッズ（{live['at']} 時点）"
+        elif btype == "単勝" and win_file:
+            omap, src = {str(k): v for k, v in win_file.items()}, f"予想ファイルのオッズ（{dr.get('odds_status') or '時点不明'}）"
+        else:
+            omap, src = {}, ""
+
+        marks = dict(zip(hs["馬番"], hs["印"])) if "印" in hs else {}
+        order = list(hs.sort_values("予想着順", ascending=True)["馬番"]) if "予想着順" in hs else list(hs["馬番"])
+        fav = next((n for n in order if marks.get(n) == "◎"), order[0])
+        sec = next((n for n in order if marks.get(n) == "○" and n != fav), order[1] if len(order) > 1 else fav)
+        holes = [int(h["馬番"]) for h in (dr.get("upset") or {}).get("穴馬候補", []) if h.get("馬番") is not None]
+
+        def hl(n):
+            o = win_file.get(n)
+            return f"{names[n]}（単勝{o:.1f}倍）" if o else names[n]
+
+        f1, f2, f3 = st.columns([1, 1, 2])
+        honmei = f1.selectbox("本命", order, index=order.index(fav), format_func=hl, key=f"dt_h_{drid}")
+        rest = [n for n in order if n != honmei]
+        taikou = f2.selectbox("対抗", [None] + rest, index=(rest.index(sec) + 1) if sec in rest else 0,
+                              format_func=lambda n: "なし" if n is None else hl(n), key=f"dt_t_{drid}")
+        rest2 = [n for n in rest if n != taikou]
+        ana = f3.multiselect("穴（複数可）", rest2, default=[n for n in holes if n in rest2][:2], format_func=hl,
+                             key=f"dt_a_{drid}")
+        others = ([taikou] if taikou is not None else []) + list(ana)
+        role = {honmei: "本命", **({taikou: "対抗"} if taikou is not None else {}), **{n: "穴" for n in ana}}
+        combos = make_combos(btype, honmei, others, "axis" if dmode == "本命を軸に流す" else "box")
+        sep = "→" if btype in ORDERED else "-"
+
+        def label(c):
+            xs = [int(x) for x in c.split("-")]
+            return sep.join(str(x) for x in xs) + "（" + "・".join(f"{role.get(x, '')}{names[x].split(' ', 1)[1]}"
+                                                                  for x in xs) + "）"
+
+        if not combos:
+            need = 2 if btype in ("馬連", "ワイド", "馬単") else 3
+            st.info(f"{btype}は{need}頭以上を選んでください。")
+        elif not omap:
+            st.info(f"{btype}のオッズがまだありません。『{btype}の最新オッズを取得』を押してください。")
+        else:
+            missing = [c for c in combos if c not in omap]
+            sel_odds = {label(c): omap[c] for c in combos if c in omap}
+            pw = {int(n): float(v) for n, v in zip(hs["馬番"], hs["買い目用勝率" if "買い目用勝率" in hs else "推定勝率"])
+                  if pd.notna(v)}
+            probs = {label(c): combo_prob(pw, btype, c) for c in combos if c in omap}
+            plan = dutch(sel_odds, int(dbudget))
+            if missing:
+                st.caption(f"オッズの無い買い目（発売なし・取消など）は外しました：{', '.join(missing)}")
+            if plan.empty:
+                st.warning(f"資金が足りません（1点あたり最低100円、{len(sel_odds)}点で{100 * len(sel_odds):,}円以上）。")
+            else:
+                s = dutch_summary(plan, probs if btype in EXCLUSIVE else None)
+                k = st.columns(4)
+                k[0].metric("使う金額", f"{s['合計']:,} 円", f"{len(plan)} 点", delta_color="off")
+                k[1].metric("どれか1つ当たったときの払戻", f"{s['最低払戻']:,} 円〜")
+                k[2].metric("そのときの収支", f"{s['最低収支']:+,} 円",
+                            "どれが当たっても損しない" if s["損しない"] else "どれが当たっても少し損",
+                            delta_color="normal" if s["損しない"] else "inverse")
+                k[3].metric("合成オッズ", f"{s['合成オッズ']:.2f} 倍",
+                            help="買い目をまとめて1つの馬券と見たときのオッズ。1倍を超えれば損しない分け方ができる")
+                show = plan.rename(columns={"馬": "買い目"})
+                show["モデルの確率"] = [probs.get(x, 0) * 100 for x in plan["馬"]]
+                st.dataframe(show, hide_index=True, use_container_width=True, column_config={
+                    "オッズ": st.column_config.NumberColumn(format="%.1f 倍"), "金額": YEN,
+                    "当たったときの払戻": YEN, "収支": YEN,
+                    "モデルの確率": st.column_config.NumberColumn(format="%.2f%%", help="モデルの勝率から出した的中確率")})
+                if btype in EXCLUSIVE:
+                    st.caption(f"モデルで見ると、買い目のどれかが当たる確率は {s['当たる確率']:.1%}、"
+                               f"1つも当たらない（資金がなくなる）確率は {1 - s['当たる確率']:.1%}。"
+                               f"この買い方の期待値は {s['期待値']:.2f}（1.0 を超えれば理論上プラス）。")
+                else:
+                    st.caption(f"{btype}は2つ以上が同時に当たることがあり、その分払戻は増えます。"
+                               "オッズは下限の値で計算しています。")
+                if not s["損しない"]:
+                    drop = drop_to_profit(sel_odds)
+                    st.warning("オッズが低すぎて、どう分けても全部を損しないようにはできません（合成オッズが1倍以下）。"
+                               + (f"オッズの低い「{'」「'.join(drop)}」を外すと損しない分け方ができます"
+                                  "（外した買い目が当たると資金はなくなります）。" if drop else ""))
+                st.caption(f"使ったオッズ：{src}。オッズは締切まで動くので、買う直前にもう一度取得してください。")
+
 # ======================================================================= レース結果
 @st.cache_resource(ttl=6 * 3600, max_entries=2, show_spinner="2026年の予想と結果を読み込んでいます…")
 def results_year(path: str, mtime: float, year: int) -> pd.DataFrame:
@@ -688,19 +814,20 @@ def results_year(path: str, mtime: float, year: int) -> pd.DataFrame:
 def results_bets(path: str, mtime: float, year: int) -> pd.DataFrame:
     """その年の4券種の買い目（1点100円の前提・払戻倍率つき）。"""
     from keiba.backtest import load_market
-    from keiba.multibet import COMBO_TYPES, year_bets
+    from keiba.multibet import COMBO_TYPES, RESERVE_TYPES, year_bets
     df = results_year(path, mtime, year)
     odds, pays = load_market(ENGINE, list(df["race_id"].unique()), COMBO_TYPES)
     names = df[["race_id", "venue", "race_no", "race_name"]].drop_duplicates("race_id")
     horse = df.set_index(["race_id", "horse_no"])["horse_name"]
-    b = pd.concat([year_bets(df, odds, pays).assign(区分="買い候補"), year_bets(df, odds, pays, reserve=True)],
-                  ignore_index=True).merge(names, on="race_id", how="left")
+    parts = [year_bets(df, odds, pays).assign(区分="買い候補", 準候補券種="")]
+    parts += [year_bets(df, odds, pays, reserve=rt).assign(準候補券種=rt) for rt in RESERVE_TYPES]
+    b = pd.concat(parts, ignore_index=True).merge(names, on="race_id", how="left")
     b["軸の馬"] = [f"{x} {horse.get((r, x), '')}" for r, x in zip(b["race_id"], b["軸"])]
     return b
 
 
 with tab_results:
-    from keiba.multibet import BET_TYPES, RULES, by_type, stake, topup
+    from keiba.multibet import BET_TYPES, RESERVE, RESERVE_TYPES, RULES, by_type, stake, topup
     from keiba.results import WF_PRED, monthly, race_table, summary
     RES_YEAR = 2026
     _wf = resolve_path(CFG, WF_PRED)
@@ -722,7 +849,7 @@ with tab_results:
             mode = c3.radio("金額", ["1点100円", "1日の予算で配分"], key="res_mode")
             bud = c4.number_input("1日の予算（円）", 1000, 1_000_000, 10000, 1000, key="res_budget",
                                   disabled=mode == "1点100円")
-            t1, t2 = st.columns([3, 2])
+            t1, t2, t3 = st.columns([3, 2.2, 1.6])
             types = t1.pills("買う券種", list(BET_TYPES), selection_mode="multi", default=list(BET_TYPES),
                              key="res_types") or []
             _mpd = int(((CFG.get("betting", {}) or {}).get("day_plan", {}) or {}).get("min_per_day", 3))
@@ -730,6 +857,10 @@ with tab_results:
                                            default=_mpd if _mpd in (0, 1, 2, 3) else 3, key="res_min_day",
                                            format_func=lambda x: "補わない" if x == 0 else f"{x}点")
             min_day = 0 if min_day is None else int(min_day)
+            _rt = ((CFG.get("betting", {}) or {}).get("day_plan", {}) or {}).get("reserve_type", RESERVE["券種"])
+            rtype = t3.selectbox("準候補の券種", list(RESERVE_TYPES),
+                                 index=list(RESERVE_TYPES).index(_rt) if _rt in RESERVE_TYPES else 0, key="res_rtype",
+                                 disabled=min_day == 0)
             with st.expander("買い方のルール"):
                 st.markdown("軸＝オッズ入りモデルで単勝の期待値が高い馬（オッズ20倍以下・勝率5%以上）。"
                             "相手は人気上位の馬に限ります。\n\n" +
@@ -745,7 +876,7 @@ with tab_results:
             allb = results_bets(str(_wf), _wf.stat().st_mtime, RES_YEAR)
             inr = allb["race_id"].isin(set(sel["race_id"]))
             main_b = allb[inr & (allb["区分"] == "買い候補") & allb["券種"].isin(types)].drop(columns="区分")
-            ab = topup(main_b, allb[inr & (allb["区分"] == "準候補")], min_day)
+            ab = topup(main_b, allb[inr & (allb["区分"] == "準候補") & (allb["準候補券種"] == rtype)], min_day)
             bets = stake(ab, "day" if mode != "1点100円" else "flat", 100, bud)
             sm = summary(races, bets)
 
@@ -767,7 +898,7 @@ with tab_results:
                 bt = by_type(bets)
                 rv_ = bets[bets["区分"] == "準候補"]
                 if len(rv_):
-                    st.caption(f"うち準候補（複勝）{len(rv_)}点：購入 {rv_['金額'].sum():,.0f}円 → 払戻 "
+                    st.caption(f"うち準候補（{rtype}）{len(rv_)}点：購入 {rv_['金額'].sum():,.0f}円 → 払戻 "
                                f"{rv_['払戻'].sum():,.0f}円（回収率 {rv_['払戻'].sum() / rv_['金額'].sum():.0%}）")
                 st.dataframe(bt, hide_index=True, use_container_width=True, column_config={
                     "購入額": YEN, "払戻": YEN, "収支": YEN,
