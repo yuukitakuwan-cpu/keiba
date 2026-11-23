@@ -669,11 +669,25 @@ def results_year(path: str, mtime: float, year: int) -> pd.DataFrame:
     return load_year(ENGINE, path, year)
 
 
+@st.cache_resource(ttl=6 * 3600, max_entries=2,
+                   show_spinner="複勝・ワイド・三連複のオッズから買い目を計算しています…（初回だけ30秒ほど）")
+def results_bets(path: str, mtime: float, year: int) -> pd.DataFrame:
+    """その年の4券種の買い目（1点100円の前提・払戻倍率つき）。"""
+    from keiba.backtest import load_market
+    from keiba.multibet import COMBO_TYPES, year_bets
+    df = results_year(path, mtime, year)
+    odds, pays = load_market(ENGINE, list(df["race_id"].unique()), COMBO_TYPES)
+    names = df[["race_id", "venue", "race_no", "race_name"]].drop_duplicates("race_id")
+    horse = df.set_index(["race_id", "horse_no"])["horse_name"]
+    b = year_bets(df, odds, pays).merge(names, on="race_id", how="left")
+    b["軸の馬"] = [f"{x} {horse.get((r, x), '')}" for r, x in zip(b["race_id"], b["軸"])]
+    return b
+
+
 with tab_results:
-    from keiba.dayplan import day_rule as _day_rule
-    from keiba.results import WF_PRED, monthly, race_table, simulate, summary
+    from keiba.multibet import BET_TYPES, RULES, by_type, stake
+    from keiba.results import WF_PRED, monthly, race_table, summary
     RES_YEAR = 2026
-    _rule = _day_rule(CFG)
     _wf = resolve_path(CFG, WF_PRED)
     if not _wf.exists():
         st.info("予想のファイル（data/backtest/market_wf_pred.pkl）がありません。")
@@ -682,66 +696,95 @@ with tab_results:
         if ydf.empty:
             st.info(f"{RES_YEAR}年の予想がありません。")
         else:
-            st.caption(f"{RES_YEAR}年のレースごとに、モデルの予想と実際の結果を並べます。予想は {RES_YEAR}年より前の"
-                       "データだけで学習したモデルのもの（後出しではありません）。買い方は「今日の予想」と同じルール"
-                       f"（単勝・期待値 {_rule['min_ev']:g} 以上・オッズ {_rule['max_odds']:g} 倍以下・勝率 "
-                       f"{_rule['min_prob']:.0%} 以上）。※買う判断に確定オッズを使っているため、実際より少し良く見えます。")
+            st.caption(f"{RES_YEAR}年のレースごとに、モデルの予想と実際の結果を並べ、4つの券種で買っていた場合の収支を"
+                       f"出します。予想は {RES_YEAR}年より前のデータだけで学習したモデルのもの（後出しではありません）。"
+                       "※買う判断に確定オッズを使っているため、実際より少し良く見えます。")
             dmin, dmax = ydf["date"].min().date(), ydf["date"].max().date()
-            c1, c2, c3, c4 = st.columns([2, 2, 1.4, 1.6])
+            c1, c2, c3, c4 = st.columns([2, 1.6, 1.4, 1.4])
             rng = c1.date_input("期間", (dmin, dmax), min_value=dmin, max_value=dmax, key="res_range")
             venues = ["すべて"] + sorted(ydf["venue"].dropna().unique().tolist())
             vsel = c2.selectbox("競馬場", venues, key="res_venue")
-            mode = c3.radio("買い方", ["1点100円", "1日の予算で配分"], key="res_mode")
+            mode = c3.radio("金額", ["1点100円", "1日の予算で配分"], key="res_mode")
             bud = c4.number_input("1日の予算（円）", 1000, 1_000_000, 10000, 1000, key="res_budget",
                                   disabled=mode == "1点100円")
+            types = st.pills("買う券種", list(BET_TYPES), selection_mode="multi", default=list(BET_TYPES),
+                             key="res_types") or []
+            with st.expander("買い方のルール"):
+                st.markdown("軸＝オッズ入りモデルで単勝の期待値が高い馬（オッズ20倍以下・勝率5%以上）。"
+                            "相手は人気上位の馬に限ります。\n\n" +
+                            "\n".join(f"- **{k}**：{v['説明']}" for k, v in RULES.items()) +
+                            "\n\n2019〜2024年で選び、2025年で確かめたルールです。回収率は 2019〜2024年 / 2025年で、"
+                            "単勝 111% / 99%、複勝 112% / 111%、ワイド 109% / 118%、三連複 109% / 122%、"
+                            "4つ合計 110% / 116%。どの券種も年によって 70〜140% とぶれます。")
             lo, hi = (rng[0], rng[1]) if isinstance(rng, (list, tuple)) and len(rng) == 2 else (dmin, dmax)
             sel = ydf[(ydf["date"].dt.date >= lo) & (ydf["date"].dt.date <= hi)]
             if vsel != "すべて":
                 sel = sel[sel["venue"] == vsel]
             races = race_table(sel)
-            bets = simulate(sel, _rule, "day" if mode != "1点100円" else "flat", 100, bud)
+            allb = results_bets(str(_wf), _wf.stat().st_mtime, RES_YEAR)
+            ab = allb[allb["race_id"].isin(set(sel["race_id"])) & allb["券種"].isin(types)]
+            bets = stake(ab, "day" if mode != "1点100円" else "flat", 100, bud)
             sm = summary(races, bets)
 
             k = st.columns(4)
             k[0].metric("収支", f"{sm['収支']:+,.0f} 円")
             k[1].metric("回収率", "—" if pd.isna(sm["回収率"]) else f"{sm['回収率']:.0%}",
-                        help=f"目標 {TARGET_ROI:.0%}")
+                        None if pd.isna(sm["回収率"]) else f"目標 {TARGET_ROI:.0%} まで {TARGET_ROI - sm['回収率']:+.0%}"
+                        if sm["回収率"] < TARGET_ROI else "目標達成", delta_color="off")
             k[2].metric("購入", f"{sm['購入額']:,.0f} 円", f"{sm['購入点数']} 点中 {sm['的中']} 点的中",
                         delta_color="off")
             k[3].metric("本命の勝率", "—" if pd.isna(sm["本命の勝率"]) else f"{sm['本命の勝率']:.1%}",
                         f"1番人気 {sm['1番人気の勝率']:.1%}" if not pd.isna(sm["1番人気の勝率"]) else None,
                         delta_color="off", help="本命＝モデルの勝率が一番高い馬。比較は単勝1番人気の勝率")
-            st.caption(f"対象 {sm['レース数']:,} レース（{lo}〜{hi}）　本命の複勝率 {sm['本命の複勝率']:.1%}")
+            st.caption(f"対象 {sm['レース数']:,} レース（{lo}〜{hi}）　買ったレース {bets['race_id'].nunique()}　"
+                       f"本命の複勝率 {sm['本命の複勝率']:.1%}")
 
-            mon = monthly(bets)
-            if not mon.empty:
+            if not bets.empty:
+                st.markdown("#### 券種ごとの収支")
+                bt = by_type(bets)
+                st.dataframe(bt, hide_index=True, use_container_width=True, column_config={
+                    "購入額": YEN, "払戻": YEN, "収支": YEN,
+                    "回収率": st.column_config.ProgressColumn(format="%.2f", min_value=0, max_value=2)})
+
+                mb = bets.assign(月=pd.to_datetime(bets["date"]).dt.strftime("%Y-%m"))
+                mt = mb.groupby(["月", "券種"])[["金額", "払戻"]].sum().reset_index()
+                mt["収支"] = mt["払戻"] - mt["金額"]
+                mon = monthly(bets)
                 fig = go.Figure()
-                fig.add_bar(x=mon["月"], y=mon["収支"], name="月の収支",
-                            marker_color=np.where(mon["収支"] >= 0, "#2e7d5b", "#c8281e"))
-                fig.add_scatter(x=mon["月"], y=mon["累計収支"], name="累計収支", mode="lines+markers",
-                                line=dict(color="#1f4e8c", width=3))
+                colors = {"単勝": "#1f4e8c", "複勝": "#2e7d5b", "ワイド": "#d08a1c", "三連複": "#8b3a8f"}
+                for t_ in [t for t in BET_TYPES if t in set(mt["券種"])]:
+                    x_ = mt[mt["券種"] == t_]
+                    fig.add_bar(x=x_["月"], y=x_["収支"], name=t_, marker_color=colors.get(t_))
+                fig.add_scatter(x=mon["月"], y=mon["累計収支"], name="累計収支（合計）", mode="lines+markers",
+                                line=dict(color="#222", width=3))
+                fig.update_layout(barmode="relative", legend=dict(orientation="h", y=1.12, x=1, xanchor="right"))
                 fig.update_xaxes(type="category")
-                fig.update_layout(legend=dict(orientation="h", y=1.12, x=1, xanchor="right"))
-                st.plotly_chart(chart_layout(fig, 300, "月ごとの収支と累計"), use_container_width=True)
-                st.dataframe(mon, hide_index=True, use_container_width=True, column_config={
-                    "購入額": YEN, "払戻": YEN, "収支": YEN, "累計収支": YEN,
-                    "回収率": st.column_config.NumberColumn(format="%.2f")})
+                st.plotly_chart(chart_layout(fig, 320, "月ごとの収支（券種別）と累計"), use_container_width=True)
+                with st.expander("月ごとの表"):
+                    st.dataframe(mon, hide_index=True, use_container_width=True, column_config={
+                        "購入額": YEN, "払戻": YEN, "収支": YEN, "累計収支": YEN,
+                        "回収率": st.column_config.NumberColumn(format="%.2f")})
 
             st.markdown("#### 買っていた馬券")
             if bets.empty:
-                st.caption("この期間・競馬場では、ルールに当てはまる馬がいませんでした。")
+                st.caption("この期間・競馬場・券種では、ルールに当てはまる買い目がありませんでした。")
             else:
+                only_hit = st.toggle("的中だけ", key="res_only_hit")
                 bv = pd.DataFrame({
                     "日付": pd.to_datetime(bets["date"]).dt.date,
                     "レース": bets["venue"].fillna("") + bets["race_no"].astype("Int64").astype(str) + "R",
-                    "レース名": bets["race_name"], "馬番": bets["horse_no"], "馬名": bets["horse_name"],
-                    "勝率": bets["p_is_win"] * 100, "オッズ": bets["odds_win"], "期待値": bets["期待値"],
-                    "着順": bets["finish_pos"].astype("Int64"), "金額": bets["金額"], "払戻": bets["払戻"],
+                    "レース名": bets["race_name"], "券種": bets["券種"], "買い目": bets["買い目"],
+                    "軸の馬": bets["軸の馬"], "確率": bets["確率"] * 100, "オッズ": bets["オッズ"],
+                    "期待値": bets["期待値"], "金額": bets["金額"], "払戻": bets["払戻"],
                     "結果": np.where(bets["払戻"] > 0, "的中", "ハズレ")})
-                st.dataframe(bv.sort_values("日付", ascending=False), hide_index=True, use_container_width=True,
-                             column_config={"勝率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f"),
+                if only_hit:
+                    bv = bv[bv["結果"] == "的中"]
+                st.dataframe(bv.sort_values(["日付", "レース"], ascending=False), hide_index=True,
+                             use_container_width=True, height=380,
+                             column_config={"確率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f"),
                                             "期待値": st.column_config.NumberColumn(format="%.2f"),
                                             "金額": YEN, "払戻": YEN})
+                st.caption("確率はモデルの勝率から出した的中確率。複勝・ワイドのオッズは下限の値です。")
 
             st.markdown("#### レースごとの予想と結果")
             only = st.toggle("本命が外れたレースだけ", key="res_only_miss")
@@ -749,13 +792,17 @@ with tab_results:
             if only:
                 rv = rv[rv["本命の着順"].notna() & (rv["本命の着順"] != 1)]
             rv["本命の勝率"] = rv["本命の勝率"] * 100
-            bought = set(bets["race_id"]) if not bets.empty else set()
-            rv.insert(1, "購入", np.where(rv["race_id"].isin(bought), "買い", ""))
+            if not bets.empty:
+                pl = bets.groupby("race_id").agg(購入=("金額", "sum"), 払戻=("払戻", "sum"))
+                rv = rv.merge(pl, left_on="race_id", right_index=True, how="left")
+            else:
+                rv["購入"], rv["払戻"] = np.nan, np.nan
             st.dataframe(rv.sort_values(["日付", "race_id"], ascending=False).drop(columns=["race_id"]),
                          hide_index=True, use_container_width=True, height=420, column_config={
-                             "本命の勝率": PCT, "本命のオッズ": st.column_config.NumberColumn(format="%.1f")})
+                             "本命の勝率": PCT, "本命のオッズ": st.column_config.NumberColumn(format="%.1f"),
+                             "購入": YEN, "払戻": YEN})
 
-            with st.expander("1レースの全馬を見る"):
+            with st.expander("1レースの全馬と買い目を見る"):
                 opts = races.sort_values(["日付", "race_id"], ascending=False)
                 labels = {r_.race_id: f"{r_.日付} {r_.レース} {r_.レース名 or ''}" for r_ in opts.itertuples()}
                 rid = st.selectbox("レース", list(labels), format_func=labels.get, key="res_race")
@@ -767,14 +814,24 @@ with tab_results:
                                        "オッズの勝率": h["mkt_p"].to_numpy() * 100,
                                        "単勝オッズ": h["odds_win"].to_numpy(),
                                        "期待値": (h["p_is_win"] * h["odds_win"]).to_numpy(),
+                                       "人気": h["popularity"].astype("Int64").to_numpy(),
                                        "着順": h["finish_pos"].astype("Int64").to_numpy()})
                     st.dataframe(hv, hide_index=True, use_container_width=True, column_config={
                         "モデルの勝率": PCT, "オッズの勝率": PCT,
                         "単勝オッズ": st.column_config.NumberColumn(format="%.1f"),
                         "期待値": st.column_config.NumberColumn(format="%.2f")})
-                    st.caption("オッズの勝率＝確定単勝オッズから出した勝率（控除率を除いて合計100%）。"
-                               "モデルの勝率がこれより高い馬が、期待値の高い馬です。")
+                    rb = bets[bets["race_id"] == rid]
+                    if len(rb):
+                        st.dataframe(rb[["券種", "買い目", "軸の馬", "オッズ", "期待値", "金額", "払戻"]],
+                                     hide_index=True, use_container_width=True, column_config={
+                                         "オッズ": st.column_config.NumberColumn(format="%.1f"),
+                                         "期待値": st.column_config.NumberColumn(format="%.2f"),
+                                         "金額": YEN, "払戻": YEN})
+                    else:
+                        st.caption("このレースは買い目なし（見送り）。")
+                    st.caption("オッズの勝率＝確定単勝オッズから出した勝率。モデルの勝率がこれより高い馬が軸の候補です。")
             st.caption(f"予想があるのは {dmin}〜{dmax}。それより後のレースは、予想ファイルを作り直すと加わります。")
+
 
 # ======================================================================= 成績と目標
 with tab_goal:
