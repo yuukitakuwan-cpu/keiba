@@ -32,20 +32,78 @@ def report_dir(cfg: dict) -> Path:
 
 
 # ------------------------------------------------------------------ 土日の朝
-def auto_predict(date: str | None = None, cfg: dict | None = None, budget: int = 10000) -> Path | None:
+def status_path(cfg: dict) -> Path:
+    return resolve_path(cfg, "data/logs/day_status.json")
+
+
+def write_status(cfg: dict, date: str, step: str, done: int = 0, total: int = 0, state: str = "running") -> None:
+    """画面に進み具合を出すための小さなファイル。"""
+    p = status_path(cfg)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"date": date, "step": step, "done": done, "total": total, "state": state,
+                             "at": dt.datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False),
+                 encoding="utf-8")
+
+
+def day_cache_path(cfg: dict, date: str) -> Path:
+    return resolve_path(cfg, f"data/cache/day_{date}.pkl")
+
+
+def _explain_all(cfg: dict, pr: Predictor, cards: list[dict], feat: pd.DataFrame, date: str, budget: int,
+                 engine) -> tuple[list[str], list[dict]]:
+    texts, summaries = [], []
+    for i, c in enumerate(cards):
+        rid = c["race"]["race_id"]
+        write_status(cfg, date, "オッズを取得して買い目を判断", i, len(cards))
+        try:
+            p = pr.explain(c, feat[feat["race_id"] == rid], budget=budget)
+        except Exception as e:  # noqa: BLE001
+            log.warning("予想に失敗 %s: %s", rid, e)
+            continue
+        save_predictions(engine, feat[feat["race_id"] == rid], p, pr.model.version)
+        texts.append(format_text(p))
+        summaries.append(to_summary(p))
+    return texts, summaries
+
+
+def _write_day(cfg: dict, date: str, version: str, budget: int, texts: list[str], summaries: list[dict]) -> Path:
+    out = report_dir(cfg) / f"predictions_{date}.txt"
+    out.write_text(f"モデル {version}\n\n" + "\n\n".join(texts), encoding="utf-8")
+    # 画面の「今日の予想」で使う一覧
+    (report_dir(cfg) / f"predictions_{date}.json").write_text(json.dumps(
+        {"date": date, "model": version, "created_at": dt.datetime.now().isoformat(timespec="minutes"),
+         "budget": budget, "races": summaries}, ensure_ascii=False, indent=1), encoding="utf-8")
+    return out
+
+
+def auto_predict(date: str | None = None, cfg: dict | None = None, budget: int = 10000,
+                 fetch_results: bool = True) -> Path | None:
     cfg = cfg or load_config()
     date = date or dt.date.today().isoformat()
+    try:
+        return _auto_predict(date, cfg, budget, fetch_results)
+    except Exception as e:
+        write_status(cfg, date, f"失敗しました：{e}", state="error")
+        raise
+
+
+def _auto_predict(date: str, cfg: dict, budget: int, fetch_results: bool) -> Path | None:
     col = Collector(cfg)
     d = dt.date.fromisoformat(date)
-    # 前日までの結果（土曜の結果など）を先に取り込む
-    col.run(d - dt.timedelta(days=3), d - dt.timedelta(days=1), odds=True, horses=False, jockeys=False,
-            backlog=False)
+    if fetch_results:
+        # 前日までの結果（土曜の結果など）を先に取り込む
+        write_status(cfg, date, "前日までの結果を取り込み")
+        col.run(d - dt.timedelta(days=3), d - dt.timedelta(days=1), odds=True, horses=False, jockeys=False,
+                backlog=False)
+    write_status(cfg, date, "出馬表を取得")
     ids = col.upcoming_race_ids(date)
     if not ids:
         log.info("%s は開催がありません", date)
+        write_status(cfg, date, "この日は開催がありません", state="done")
         return None
     cards = []
-    for rid in ids:
+    for i, rid in enumerate(ids):
+        write_status(cfg, date, "出馬表を取得", i, len(ids))
         try:
             c = col.fetch_racecard(rid, date)
         except Exception as e:  # noqa: BLE001
@@ -57,27 +115,42 @@ def auto_predict(date: str | None = None, cfg: dict | None = None, budget: int =
             log.warning("枠順がまだ発表されていないため予想できません %s（発表後にもう一度実行してください）", rid)
             continue
         cards.append(c)
+    if not cards:
+        write_status(cfg, date, "枠順がまだ発表されていません", state="done")
+        return None
+    write_status(cfg, date, "特徴量を作って予想（1〜3分）", 0, len(cards))
     pr = Predictor(cfg, collector=col)
     feat = pr.predict_cards(cards)
-    texts, summaries = [], []
-    for c in cards:
-        rid = c["race"]["race_id"]
-        try:
-            p = pr.explain(c, feat[feat["race_id"] == rid], budget=budget)
-        except Exception as e:  # noqa: BLE001
-            log.warning("予想に失敗 %s: %s", rid, e)
-            continue
-        save_predictions(col.engine, feat[feat["race_id"] == rid], p, pr.model.version)
-        texts.append(format_text(p))
-        summaries.append(to_summary(p))
-    out = report_dir(cfg) / f"predictions_{date}.txt"
-    out.write_text(f"モデル {pr.model.version}\n\n" + "\n\n".join(texts), encoding="utf-8")
-    # 画面の「今日の予想」で使う一覧
-    (report_dir(cfg) / f"predictions_{date}.json").write_text(json.dumps(
-        {"date": date, "model": pr.model.version, "created_at": dt.datetime.now().isoformat(timespec="minutes"),
-         "budget": budget, "races": summaries}, ensure_ascii=False, indent=1), encoding="utf-8")
+    # オッズの更新だけなら特徴量を作り直さなくて済むように残しておく
+    cp = day_cache_path(cfg, date)
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    pd.to_pickle({"model": pr.model.version, "cards": cards, "feat": feat}, cp)
+    texts, summaries = _explain_all(cfg, pr, cards, feat, date, budget, col.engine)
+    out = _write_day(cfg, date, pr.model.version, budget, texts, summaries)
+    write_status(cfg, date, f"{len(summaries)} レースを予想しました", len(summaries), len(summaries), state="done")
     log.info("%d レースを予想しました → %s", len(texts), out)
     return out
+
+
+def refresh_odds(date: str, cfg: dict | None = None, budget: int = 10000) -> Path | None:
+    """オッズだけ取り直して買い目を判断し直す（特徴量は auto_predict のときのものを使う。数十秒）。"""
+    cfg = cfg or load_config()
+    cp = day_cache_path(cfg, date)
+    try:
+        if not cp.exists():
+            return _auto_predict(date, cfg, budget, fetch_results=False)
+        cache = pd.read_pickle(cp)
+        pr = Predictor(cfg)
+        if cache["model"] != pr.model.version:  # モデルが替わっていたら作り直す
+            return _auto_predict(date, cfg, budget, fetch_results=False)
+        texts, summaries = _explain_all(cfg, pr, cache["cards"], cache["feat"], date, budget, pr.engine)
+        out = _write_day(cfg, date, pr.model.version, budget, texts, summaries)
+        write_status(cfg, date, f"オッズを更新しました（{len(summaries)} レース）", len(summaries), len(summaries),
+                     state="done")
+        return out
+    except Exception as e:
+        write_status(cfg, date, f"失敗しました：{e}", state="error")
+        raise
 
 
 # ------------------------------------------------------------------ 答え合わせ

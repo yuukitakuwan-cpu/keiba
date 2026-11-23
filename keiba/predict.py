@@ -199,7 +199,9 @@ class Predictor:
 
         # オッズ
         if odds_rows is None and live_odds:
-            odds_rows = pd.DataFrame(self.col.fetch_odds(race_id, LIVE_ODDS_TYPES, cache=False))
+            # 単勝だけで買う設定なら単勝オッズだけ取る（1レース数秒。5券種だと15秒以上かかる）
+            types = (1,) if self.strategy == "market_win" else LIVE_ODDS_TYPES
+            odds_rows = pd.DataFrame(self.col.fetch_odds(race_id, types, cache=False))
         odds_status = "なし"
         mk: dict = {}
         if odds_rows is not None and len(odds_rows):
@@ -262,6 +264,7 @@ class Predictor:
             ev = (bets["期待値"] * bets["金額"]).sum() / bets["金額"].sum()
             summary = {"判断": "購入候補あり", "合計金額": int(bets["金額"].sum()), "点数": int(len(bets)),
                        "平均期待値": round(float(ev), 2)}
+        summary["basis"] = "market" if (self.strategy == "market_win" and use_mkt) else "blend"
         upset = self.upset_score(rows, race, pace)
         return RacePrediction(race, table, pace, bets, summary, upset, odds_status, notes)
 
@@ -496,6 +499,7 @@ def to_summary(p: RacePrediction) -> dict:
         "total": p.bet_summary.get("合計金額", 0),
         "n_bets": p.bet_summary.get("点数", 0),
         "avg_ev": p.bet_summary.get("平均期待値"),
+        "basis": p.bet_summary.get("basis"),
         "bets": records(p.bets.drop(columns=["ケリー"], errors="ignore")),
         "horses": records(horses),
         "comments": {str(int(n)): c for n, c in zip(p.table["馬番"], p.table["根拠"])},

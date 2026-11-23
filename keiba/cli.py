@@ -127,7 +127,13 @@ def cmd_predict(a) -> None:
 
 def cmd_auto_predict(a) -> None:
     from .weekly import auto_predict
-    out = auto_predict(a.date, budget=a.budget)
+    out = auto_predict(a.date, budget=a.budget, fetch_results=not a.no_results)
+    print(f"保存しました: {out}" if out else "開催がありません")
+
+
+def cmd_day_refresh(a) -> None:
+    from .weekly import refresh_odds
+    out = refresh_odds(a.date, budget=a.budget)
     print(f"保存しました: {out}" if out else "開催がありません")
 
 
@@ -235,7 +241,13 @@ def main(argv=None) -> None:
     ap = sub.add_parser("auto-predict", help="その日の全レースを自動で予想して保存する（土日の朝用）")
     ap.add_argument("--date", help="開催日（省略時は今日）")
     ap.add_argument("--budget", type=int, default=10000)
+    ap.add_argument("--no-results", action="store_true", help="前日までの結果の取り込みを省く（速い）")
     ap.set_defaults(func=cmd_auto_predict)
+
+    dr = sub.add_parser("day-refresh", help="その日の予想のオッズだけ取り直して買い目を判断し直す")
+    dr.add_argument("--date", required=True)
+    dr.add_argument("--budget", type=int, default=10000)
+    dr.set_defaults(func=cmd_day_refresh)
 
     w = sub.add_parser("weekly", help="結果の取り込み→答え合わせ→再学習（日曜の夜用）")
     w.set_defaults(func=cmd_weekly)

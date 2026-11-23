@@ -156,7 +156,8 @@ def chart_layout(fig, height=340, title=None):
     return fig
 
 
-@st.cache_data(ttl=600, show_spinner="データを読み込んでいます…")
+# 大きな表は cache_resource（毎回コピーしない。cache_data だと再表示のたびに数秒かかる）。中身は書き換えないこと
+@st.cache_resource(ttl=6 * 3600, show_spinner="データを読み込んでいます…")
 def base_data() -> pd.DataFrame:
     from keiba.features import load_base
     return load_base(ENGINE)
@@ -175,7 +176,9 @@ def db_status() -> dict:
                (SELECT COUNT(*) FROM horses) AS horses,
                (SELECT COUNT(*) FROM horses WHERE detail_fetched IN (1, true)) AS horses_detail,
                (SELECT MIN(date) FROM races) AS first, (SELECT MAX(date) FROM races) AS last,
-               (SELECT COUNT(DISTINCT race_id) FROM odds WHERE status='result') AS odds_races
+               (SELECT COUNT(*) FROM races r WHERE EXISTS (SELECT 1 FROM odds o
+                                                            WHERE o.race_id = r.race_id AND o.status = 'result'))
+                   AS odds_races
     """).iloc[0]
     return {k: c[k] for k in c.index}
 
@@ -267,7 +270,7 @@ def result_line(result: dict, horses: pd.DataFrame) -> str:
     return f'<div class="res-line">結果　{"　".join(parts)}{rho}</div>'
 
 
-@st.cache_data(ttl=3600, show_spinner="バックテストのデータを読み込んでいます…", max_entries=2)
+@st.cache_resource(ttl=6 * 3600, show_spinner="バックテストのデータを読み込んでいます…", max_entries=2)
 def backtest_inputs(path: str, mtime: float):
     """成績タブ用：walk-forward の予測・出走表・確定オッズ・払戻（予測ファイルが変わるまで使い回す）。"""
     from keiba.backtest import load_market
@@ -281,13 +284,27 @@ def backtest_inputs(path: str, mtime: float):
     return pred, ent, odds, pays
 
 
-def model_meta() -> dict | None:
+@st.cache_resource(ttl=600, show_spinner=False)
+def current_model():
+    """採用中のモデル（読み込みに数秒かかるので使い回す。10分ごとに読み直し）。"""
     from keiba.model import load_current
     try:
-        cur = load_current(CFG)
+        return load_current(CFG)
     except Exception:  # noqa: BLE001
         return None
+
+
+def model_meta() -> dict | None:
+    cur = current_model()
     return cur.meta if cur else None
+
+
+@st.cache_resource(ttl=6 * 3600, max_entries=16, show_spinner="バックテストを計算しています…")
+def cached_backtest(path: str, mtime: float, strategies: tuple, alpha: float) -> dict:
+    """成績タブのバックテスト（同じ条件なら計算し直さない。ほかのタブを触っても待たされない）。"""
+    from keiba.backtest import run_backtest
+    pred, ent, odds, pays = backtest_inputs(path, mtime)
+    return run_backtest(pred, ent, odds, pays, list(strategies), alpha=alpha)
 
 
 def prediction_files() -> dict[str, Path]:
@@ -303,8 +320,8 @@ with st.sidebar:
         _mw = CFG.get("betting", {}).get("market_win", {}) or {}
         budget = 10000
         st.caption(f"買い方：オッズ入りモデルで、単勝の期待値 {_mw.get('min_ev', 1.2)} 以上・"
-                   f"オッズ {_mw.get('max_odds', 20)} 倍以下の馬を {_mw.get('stake', 100)} 円ずつ"
-                   "（config.yaml の betting で変更）")
+                   f"オッズ {_mw.get('max_odds', 20)} 倍以下の馬を買う。金額は『今日の予想』で入れた"
+                   "1日の予算から自動で配分（config.yaml の betting で変更）")
     else:
         budget = st.number_input("1レースの予算（円）", 1000, 1_000_000, 10000, step=1000,
                                  help="買い目の金額は 1/4 ケリーで配分します。1レースで使うのは最大で予算の半分です。")
@@ -317,7 +334,12 @@ with st.sidebar:
     else:
         m = meta.get("metrics", {})
         ll, mk, a = m.get("logloss_win"), m.get("logloss_win_market"), meta.get("market_alpha")
-        if ll is not None and mk is not None and ll < mk:
+        mm = m.get("market_model") or {}
+        if mm.get("logloss_win") is not None and mm["logloss_win"] < mm.get("logloss_win_market", 0):
+            st.markdown(badge("✓ オッズ入りモデルは市場より良い", "buy"), unsafe_allow_html=True)
+            st.caption(f"勝率の誤差 {mm['logloss_win']:.4f}（オッズだけ {mm['logloss_win_market']:.4f}）。"
+                       "差はわずかなので、買い候補は約10レースに1回です。")
+        elif ll is not None and mk is not None and ll < mk:
             st.markdown(badge("✓ 市場より良い", "buy"), unsafe_allow_html=True)
         elif a:
             st.markdown(badge("△ 市場と合成で有効", "warn"), unsafe_allow_html=True)
@@ -346,67 +368,167 @@ tab_today, tab_race, tab_goal, tab_stats, tab_data = st.tabs(
     ["📋 今日の予想", "🔍 レース詳細", "🎯 成績と目標", "📊 データ分析", "⚙️ データ・モデル"])
 
 # ======================================================================= 今日の予想
+def _job_running() -> bool:
+    p = st.session_state.get("day_job")
+    return p is not None and p.poll() is None
+
+
+def start_day_job(args: list[str]) -> None:
+    log = resolve_path(CFG, "data/logs/app_predict.log")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a", encoding="utf-8") as f:
+        st.session_state["day_job"] = subprocess.Popen([sys.executable, "-m", "keiba", *args], cwd=ROOT,
+                                                       stdout=f, stderr=subprocess.STDOUT)
+    st.session_state["day_job_seen"] = True
+
+
+def read_day_status() -> dict:
+    p = resolve_path(CFG, "data/logs/day_status.json")
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def day_job_panel() -> None:
+    """予想を作っている間は数秒ごとに進み具合を表示し、終わったら画面を更新する（画面は固まらない）。"""
+    running = _job_running()
+
+    @st.fragment(run_every=2 if running else None)
+    def _panel():
+        s = read_day_status()
+        if _job_running():
+            total = s.get("total") or 0
+            frac = min(1.0, (s.get("done") or 0) / total) if total else 0.0
+            st.progress(frac, text=f"{s.get('date', '')}：{s.get('step', '準備中')}"
+                                   + (f"（{s.get('done')}/{total}）" if total else "") + "…")
+        elif st.session_state.pop("day_job_seen", False):
+            st.rerun()
+        elif s.get("state") == "error":
+            st.error(f"前回の予想は失敗しました：{s.get('step')}（data/logs/app_predict.log）")
+    _panel()
+
+
+def _plan_history(files: dict, budget: float, rule: dict) -> pd.DataFrame:
+    from keiba.dayplan import allocate_day, settle, split_day
+    hist = []
+    for d_, pth in sorted(files.items()):
+        rs = json.loads(pth.read_text(encoding="utf-8"))["races"]
+        b_, _, _ = split_day(rs, rule)
+        pl = settle(allocate_day(b_, budget, rule), race_results(tuple(x["race"].get("race_id") for x in rs)))
+        fin = pl[pl["結果"] != "結果待ち"] if len(pl) else pl
+        hist.append({"日付": d_, "買い": len(pl), "的中": int((fin["結果"] == "的中").sum()) if len(fin) else 0,
+                     "購入額": int(fin["金額"].sum()) if len(fin) else 0,
+                     "払戻": int(fin["払戻"].sum()) if len(fin) else 0})
+    return pd.DataFrame(hist)
+
+
 with tab_today:
+    from keiba.dayplan import allocate_day, day_rule, settle, split_day
+    rule = day_rule(CFG)
     files = prediction_files()
     today = dt.date.today()
-    dates = sorted(files, reverse=True)
-    default = next((d for d in sorted(files) if d >= str(today)), dates[0] if dates else None)
-    c1, c2 = st.columns([2, 3])
-    if dates:
-        sel = c1.selectbox("開催日", dates, index=dates.index(default),
-                           format_func=lambda d: f"{d}（{'月火水木金土日'[dt.date.fromisoformat(d).weekday()]}）")
-    else:
-        sel = None
-    with c2.popover("別の日を予想する", use_container_width=True):
-        nd = st.date_input("開催日", today, key="new_pred_date")
-        st.caption("出馬表・オッズを取得して全レースを予想します。データ取得と同時だと数十分かかります。")
-        if st.button("予想を開始", type="primary"):
-            log = resolve_path(CFG, "data/logs/app_predict.log")
-            log.parent.mkdir(parents=True, exist_ok=True)
-            with open(log, "a", encoding="utf-8") as f:
-                subprocess.Popen([sys.executable, "-m", "keiba", "auto-predict", "--date", str(nd),
-                                  "--budget", str(int(budget))], cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
-            st.success("開始しました。終わったら『表示を更新』してください。")
+    if "day_date" not in st.session_state:
+        st.session_state["day_date"] = dt.date.fromisoformat(
+            next((d for d in sorted(files) if d >= str(today)), max(files) if files else str(today)))
+    c1, c2, c3, c4 = st.columns([2, 2, 1.4, 1.4])
+    sel_date = c1.date_input("開催日", key="day_date", format="YYYY/MM/DD")
+    day_budget = c2.number_input("この日の予算（円）", 100, 10_000_000, 10000, step=1000, key="day_budget",
+                                 help="買い候補に自動で配分します（期待値の高い馬に多め、1点は予算の"
+                                      f"{rule['cap']:.0%}まで、{rule['unit']}円単位）。買い候補が少ない日は使い切りません。")
+    sel = str(sel_date)
+    have = sel in files
+    c3.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+    c4.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+    busy = _job_running()
+    if c3.button("予想を作る" if not have else "作り直す", type="primary" if not have else "secondary",
+                 use_container_width=True, disabled=busy,
+                 help="出馬表・オッズを取得して全レースを予想します（約5分）。"):
+        start_day_job(["auto-predict", "--date", sel, "--budget", str(int(day_budget)), "--no-results"])
+        st.rerun()
+    if c4.button("オッズを更新", use_container_width=True, disabled=busy or not have,
+                 help="オッズだけ取り直して、買い候補と配分を判断し直します（1〜2分）。"):
+        start_day_job(["day-refresh", "--date", sel, "--budget", str(int(day_budget))])
+        st.rerun()
+    day_job_panel()
 
-    if meta is not None and not meta.get("market_alpha"):
-        st.warning("モデルはまだ市場（オッズ）に勝てていません。買い候補が出ても参考程度にしてください。", icon="⚠️")
-    if sel is None:
-        st.info("まだ予想がありません。右上の『別の日を予想する』から作るか、土日の朝の自動予想を待ってください。")
+    if not have:
+        st.info(f"{sel} の予想はまだありません。『予想を作る』を押してください"
+                "（土日の朝 8:40 には自動で作ります）。")
     else:
         data = json.loads(files[sel].read_text(encoding="utf-8"))
         races = data["races"]
-        buys = [r for r in races if r["decision"] == "購入候補あり"]
-        evs = [r["avg_ev"] for r in buys if r.get("avg_ev")]
-        kpis = [("予想したレース", f"{len(races)}"), ("買い候補", f"{len(buys)} レース"),
-                ("合計購入額", f"{sum(r['total'] or 0 for r in buys):,} 円"),
-                ("平均期待値", f"{np.mean(evs):.2f}" if evs else "—")]
+        buys, watch, skips = split_day(races, rule)
+        plan = allocate_day(buys, day_budget, rule)
+        results = race_results(tuple(r["race"].get("race_id") for r in races))
+        plan = settle(plan, results)
+        spent = int(plan["金額"].sum()) if len(plan) else 0
+        done = plan[plan["結果"] != "結果待ち"] if len(plan) else plan
+        kpis = [("予算", f"{int(day_budget):,} 円"), ("使う額", f"{spent:,} 円"),
+                ("買い候補", f"{len(plan)} 点・{plan['race_id'].nunique() if len(plan) else 0} レース"),
+                ("見送り", f"{len(skips)} レース")]
+        if len(done):
+            back = float(done["払戻"].sum())
+            kpis[3] = ("結果（確定分）", f"{back:,.0f} 円・{back / done['金額'].sum():.0%}")
         st.markdown('<div class="kpis">' + "".join(
             f'<div class="kpi"><div class="kpi-l">{k}</div><div class="kpi-v">{v}</div></div>' for k, v in kpis)
             + "</div>", unsafe_allow_html=True)
-        st.caption(f"予想した時刻 {data.get('created_at', '-')}｜モデル {data.get('model')}｜"
-                   "オッズは締切までに変わります。買う前に『レース詳細』で予想し直してください。")
+        odds_at = sorted({str(r.get("odds_status") or "").split("（")[1][:11]
+                          for r in races if "（" in str(r.get("odds_status") or "")})
+        st.caption(f"予想 {data.get('created_at', '-').replace('T', ' ')}｜モデル {data.get('model')}｜"
+                   + (f"オッズ {odds_at[0]}〜{odds_at[-1]} 時点" if odds_at else "オッズなし")
+                   + "｜オッズは締切まで動くので、買う前に『オッズを更新』してください。")
 
+        st.markdown("#### 買い候補")
+        if plan.empty:
+            st.success("この日は買い候補がありません。条件に届かないレースを見送るのも大切な戦略です。")
+        else:
+            show = plan[["発走", "レース", "馬番", "馬名", "勝率", "オッズ", "期待値", "金額", "結果", "払戻"]].copy()
+            show["勝率"] = show["勝率"] * 100
+            st.dataframe(show, hide_index=True, use_container_width=True, column_config={
+                "勝率": PCT, "オッズ": st.column_config.NumberColumn(format="%.1f 倍"),
+                "期待値": st.column_config.NumberColumn(format="%.2f", help="勝率×オッズ。1.2 以上を買う"),
+                "金額": YEN, "払戻": YEN})
+            st.caption("買い方：単勝。勝率はオッズ入りモデルの推定。金額は期待値の高い馬に多めに配っています。")
+        wc, sc = st.columns(2)
+        with wc:
+            st.markdown(f"#### 注目（オッズ次第） {len(watch)} 頭")
+            if watch.empty:
+                st.caption("ありません。")
+            else:
+                st.dataframe(watch[["発走", "レース", "馬番", "馬名", "今のオッズ", "買いになるオッズ"]],
+                             hide_index=True, use_container_width=True, column_config={
+                                 "今のオッズ": st.column_config.NumberColumn(format="%.1f 倍"),
+                                 "買いになるオッズ": st.column_config.NumberColumn(format="%.1f 倍以上")})
+                st.caption("締切前にオッズがこの倍率以上になっていたら買い候補になります。")
+        with sc:
+            st.markdown(f"#### 見送り {len(skips)} レース")
+            st.dataframe(skips[["発走", "レース", "レース名", "理由"]], hide_index=True, use_container_width=True,
+                         height=min(400, 38 + 35 * max(1, len(skips))))
+
+        # ---- レースごとの予想（配分した金額で馬券を表示）
+        amounts = {(r_, int(n)): int(a) for r_, n, a in zip(plan["race_id"], plan["馬番"], plan["金額"])} \
+            if len(plan) else {}
+        st.markdown("#### レースごとの予想")
         f1, f2 = st.columns([2, 3])
-        show = f1.segmented_control("表示", ["買い候補だけ", "すべて"], default="すべて" if not buys else "買い候補だけ",
-                                    key="today_filter") or "すべて"
+        only = f1.segmented_control("表示", ["買い候補だけ", "すべて"],
+                                    default="すべて" if plan.empty else "買い候補だけ", key="today_filter") or "すべて"
         venues = sorted({r["race"].get("venue") for r in races if r["race"].get("venue")})
         vsel = f2.pills("競馬場", venues, selection_mode="multi", default=venues, key="today_venues") or venues
-        shown = [r for r in races if r["race"].get("venue") in vsel and (show == "すべて" or r in buys)]
-        if not shown:
-            if show == "買い候補だけ":
-                st.success("この日は買い候補がありません。期待値が基準に届かないレースを見送るのも大切な戦略です。")
-            else:
-                st.info("該当するレースがありません。")
+        buy_ids = set(plan["race_id"]) if len(plan) else set()
+        shown = [r for r in races if r["race"].get("venue") in vsel
+                 and (only == "すべて" or r["race"].get("race_id") in buy_ids)]
         shown.sort(key=lambda r: (r["race"].get("start_time") or "99:99", r["race"].get("venue") or ""))
-
-        results = race_results(tuple(r["race"].get("race_id") for r in shown))
         cols = st.columns(3)
         for i, r in enumerate(shown):
             race = r["race"]
+            rid = race.get("race_id")
+            bets = [{"券種": "単勝", "買い目": str(n), "金額": a} for (x, n), a in amounts.items() if x == rid]
             with cols[i % 3].container(border=True):
                 st.markdown(
                     f'<div class="rc-head"><span class="rc-no">{race.get("venue", "")}{race.get("race_no", "")}R</span>'
-                    f'<span>{race.get("start_time") or ""}</span>{decision_badge(r["decision"])}'
+                    f'<span>{race.get("start_time") or ""}</span>'
+                    f'{decision_badge("購入候補あり" if bets else "見送り推奨")}'
                     f'{upset_badge(r["upset"].get("スコア"))}</div>'
                     f'<div class="rc-name">{race.get("race_name") or ""}</div>'
                     f'<div class="rc-sub">{race.get("surface") or ""}{race.get("distance") or ""}m・'
@@ -418,18 +540,20 @@ with tab_today:
                     odds = f'{h["単勝オッズ"]:.1f}倍' if h.get("単勝オッズ") else "オッズなし"
                     lines.append(f'<b>{h["印"]}</b>{int(h["馬番"])} {h.get("馬名") or ""}'
                                  f'　<span class="kpi-note">勝率{(h.get("推定勝率") or 0):.0%}・{odds}</span>')
-                res = results.get(race.get("race_id"))
+                res = results.get(rid)
                 if res is not None:
                     lines = [ln + f'　→ <b style="width:auto">{res["pos"].get(int(h["馬番"])) or "-"}着</b>'
                              for ln, h in zip(lines, marks)]
                 st.markdown(f'<div class="marks">{"<br>".join(lines)}</div>', unsafe_allow_html=True)
                 if res is not None:
                     st.markdown(result_line(res, pd.DataFrame(r["horses"])), unsafe_allow_html=True)
-                if r["decision"] == "購入候補あり":
-                    st.markdown(f"**勝負馬券 {r['n_bets']}点・{r['total']:,}円**（期待値 {r['avg_ev']}）")
-                    st.markdown(ticket_html(race, r["bets"], res), unsafe_allow_html=True)
-                elif r.get("reason"):
-                    st.caption(r["reason"])
+                if bets:
+                    st.markdown(f"**勝負馬券 {len(bets)}点・{sum(b['金額'] for b in bets):,}円**")
+                    st.markdown(ticket_html(race, bets, res), unsafe_allow_html=True)
+                else:
+                    reason = skips.loc[skips["race_id"] == rid, "理由"]
+                    if len(reason):
+                        st.caption(reason.iloc[0])
                 if res is not None:
                     with st.expander("予想着順と実際の着順"):
                         st.dataframe(compare_table(pd.DataFrame(r["horses"]), res), hide_index=True,
@@ -447,6 +571,20 @@ with tab_today:
                         st.caption(f"穴馬候補 {h.get('馬番')} {h.get('馬名')}（{h.get('人気')}番人気）：{h.get('理由')}")
                     for n in r.get("notes", []):
                         st.caption(f"⚠ {n}")
+
+        # ---- これまでの答え合わせ（同じ予算・同じ配り方で、保存してある全部の日を計算し直す）
+        with st.expander("これまでの答え合わせ（この配り方で買っていたら）"):
+            hdf = _plan_history(files, day_budget, rule)
+            if hdf.empty or hdf["購入額"].sum() == 0:
+                st.caption("結果の出た買い候補はまだありません。")
+            else:
+                hdf["回収率"] = hdf["払戻"] / hdf["購入額"].replace(0, np.nan) * 100
+                tot = hdf[["買い", "的中", "購入額", "払戻"]].sum()
+                st.markdown(f"合計：{int(tot['購入額']):,} 円 → {int(tot['払戻']):,} 円"
+                            f"（回収率 **{tot['払戻'] / tot['購入額']:.0%}**・的中 {int(tot['的中'])}/{int(tot['買い'])}）")
+                st.dataframe(hdf.sort_values("日付", ascending=False), hide_index=True, use_container_width=True,
+                             column_config={"購入額": YEN, "払戻": YEN, "回収率": PCT})
+            st.caption("オッズ入りモデルの勝率が無い古い予想の日は、買い候補が出ないため数に入りません。")
 
 # ======================================================================= レース詳細
 with tab_race:
@@ -533,12 +671,10 @@ with tab_goal:
     if not wf_path.exists():
         st.info("まだバックテストの予測がありません。下の『予測を作り直す』で作ってください。")
     else:
-        pred, ent, odds, pays = backtest_inputs(str(wf_path), wf_path.stat().st_mtime)
         names = [s.name for s in DEFAULT_STRATEGIES]
         g1, g2 = st.columns([3, 2])
         main = g1.selectbox("評価する買い方", names, index=len(names) - 1)
-        from keiba.model import load_current
-        _cur = load_current(CFG)
+        _cur = current_model()
         _a = CFG["betting"].get("market_alpha")
         if not isinstance(_a, (int, float)):
             _a = _cur.meta.get("market_alpha", 0.5) if _cur else 0.5
@@ -552,7 +688,7 @@ with tab_goal:
             chosen = st.multiselect("比べる買い方", names, default=names[:2])
         custom = Strategy(f"自分：{btype} 期待値{mev}以上 確率{mpr:.0%}以上", "ev", (btype,), mev, mpr)
         strategies = [s for s in DEFAULT_STRATEGIES if s.name in set(chosen) | {main}] + [custom]
-        res = run_backtest(pred, ent, odds, pays, strategies, alpha=alpha)
+        res = cached_backtest(str(wf_path), wf_path.stat().st_mtime, tuple(strategies), float(alpha))
         bets = res[main]
 
         if bets.empty:
@@ -623,7 +759,7 @@ with tab_goal:
             fig.update_layout(hovermode="x unified", legend=dict(orientation="h", y=-0.2, title=None),
                               yaxis_title="累積収支（円）")
             st.plotly_chart(chart_layout(fig, 400, "収支の推移"), use_container_width=True)
-        if any(len(v) for v in res.values()) and odds.empty:
+        if any(len(v) for v in res.values()) and backtest_inputs(str(wf_path), wf_path.stat().st_mtime)[2].empty:
             st.warning("確定オッズ（複勝・馬連・ワイド・三連複）が無いため、それらの券種は計算できません。")
 
     with st.expander("バックテストの予測を作り直す（データ量によって数分〜数十分）"):

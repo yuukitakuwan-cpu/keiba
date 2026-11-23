@@ -185,18 +185,36 @@ class Collector:
         for t in types:
             url = f"{RACE_BASE}/api/api_get_jra_odds.html?race_id={race_id}&type={t}&action=update"
             try:
-                raw = self.fetcher.get_html(url, use_cache=cache, store=cache) if cache else \
-                    self.fetcher.get_html(url, max_age_sec=300)
+                if cache:
+                    raw = self.fetcher.get_html(url, use_cache=True, store=True)
+                    parsed = parse_odds_json(raw, t)
+                else:
+                    parsed = self._live_odds(race_id, t)
             except FetchError as e:
                 log.warning("%s", e)
                 continue
-            parsed = parse_odds_json(raw, t)
             if cache and parsed["status"] != "result":
                 self.fetcher.drop_cache(url)
             for r in parsed["rows"]:
                 out.append({**r, "race_id": race_id, "status": parsed["status"] or "NG",
                             "official_datetime": parsed["official_datetime"], "fetched_at": now})
         return out
+
+    def _live_odds(self, race_id: str, t: int) -> dict:
+        """発売中のオッズ。
+
+        最新（action=update）はサイトの決まりで1日数回（クッキーごとに5回）までしか返らない。
+        使い切ったら action=init（サイト側で少し前に更新された値。最大20分ほど遅れる）に切り替える。
+        制限をすり抜ける工夫（クッキーを消す等）はしない。
+        """
+        base = f"{RACE_BASE}/api/api_get_jra_odds.html?race_id={race_id}&type={t}"
+        if not getattr(self, "_odds_update_limited", False):
+            parsed = parse_odds_json(self.fetcher.get_html(base + "&action=update", use_cache=False, store=False), t)
+            if parsed["status"] != "limit":
+                return parsed
+            self._odds_update_limited = True
+            log.info("最新オッズの回数上限に達したため、少し前のオッズ（init）に切り替えます")
+        return parse_odds_json(self.fetcher.get_html(base + "&action=init", max_age_sec=120), t)
 
     # ---------- 馬・騎手の詳細 ----------
     def collect_horse_details(self, limit: int | None = None,
