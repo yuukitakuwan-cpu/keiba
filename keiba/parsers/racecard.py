@@ -31,9 +31,22 @@ def parse_shutuba(html: str, race_id: str, date: str | None = None) -> dict:
     m = re.search(r"天候\s*:\s*(\S+)", d1)
     if m:
         weather = m.group(1)
-    m = re.search(r"馬場\s*:\s*(良|稍重|重|不良|稍)", d1)
+    m = re.search(r"馬場\s*:\s*(良|稍重|重|不良|稍|不)", d1)
     if m:
-        track = {"稍": "稍重"}.get(m.group(1), m.group(1))
+        track = {"稍": "稍重", "不": "不良"}.get(m.group(1), m.group(1))
+    # 今の出馬表の形：天候はアイコン（aria-label="雨"）、馬場は <span class="Item04"> 稍</span> のように1文字
+    rd1 = s.select_one(".RaceData01")
+    if rd1 is not None:
+        if weather is None:
+            w = rd1.select_one("[class*=Icon_Weather]")
+            if w is not None and (w.get("aria-label") or w.get("title")):
+                weather = w.get("aria-label") or w.get("title")
+        if track is None:
+            it = rd1.select_one(".Item04")
+            t = norm(it.get_text(" ", strip=True)) if it is not None else ""
+            m = re.fullmatch(r"(?:馬場\s*:\s*)?(良|稍重|重|不良|稍|不)", t)
+            if m:
+                track = {"稍": "稍重", "不": "不良"}.get(m.group(1), m.group(1))
     m = re.search(r"(\d{1,2}:\d{2})発走", d1)
     start_time = m.group(1) if m else None
     cls = normalize_class(d2)

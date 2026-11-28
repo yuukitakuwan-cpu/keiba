@@ -90,6 +90,31 @@ def _target_rows(engine, card: dict) -> pd.DataFrame:
     return df.drop(columns=["jockey_full", "trainer_full", "cancelled"], errors="ignore")
 
 
+TRACK_CONDITIONS = ("良", "稍重", "重", "不良")
+TRACK_COLS = ("h_track_top3", "sire_track_top3")
+
+
+def add_track_alternatives(tgt: pd.DataFrame, hist: pd.DataFrame) -> pd.DataFrame:
+    """予想するレースの各馬に、4つの馬場それぞれでの h_track_top3 / sire_track_top3 を付ける（列名 …@良 など）。
+
+    式は model.build_features の _prior_rate と同じ：（前日までの3着内数 ＋ 事前数×全体の3着内率）÷（出走数 ＋ 事前数）。
+    事前数は馬 2、父 30。
+    """
+    tgt = tgt.copy()
+    gt = float(hist["is_top3"].mean()) if len(hist) else 0.24
+    for key, col, prior in (("horse_id", "h_track_top3", 2.0), ("sire_id", "sire_track_top3", 30.0)):
+        if key not in hist or key not in tgt:
+            continue
+        a = hist.groupby([key, "track_condition"], observed=True)["is_top3"].agg(["size", "sum"])
+        for c in TRACK_CONDITIONS:
+            sub = a.xs(c, level="track_condition") if c in a.index.get_level_values(1) else a.iloc[0:0]
+            n = tgt[key].map(sub["size"]).fillna(0.0)
+            t3 = tgt[key].map(sub["sum"]).fillna(0.0)
+            v = (t3 + prior * gt) / (n + prior)
+            tgt[f"{col}@{c}"] = v.where(tgt[key].notna())
+    return tgt
+
+
 class Predictor:
     """履歴データを1回だけ読み込んで、複数レースの予想に使い回す。"""
 
@@ -173,6 +198,9 @@ class Predictor:
         allrows["_obs"] = allrows["_obs"].astype(int)
         feat = build_features(add_derived(allrows))
         tgt = feat[feat["race_id"].isin(target_ids)].copy()
+        # 馬場状態が発表前でも、あとで発表された馬場に差し替えられるように、4つの馬場それぞれでの
+        # 「その馬の馬場別成績」「父の馬場別成績」を用意しておく（build_features と同じ式・同じ平滑化）
+        tgt = add_track_alternatives(tgt, feat[(feat["_obs"] == 1) & (feat["date"] < tgt["date"].min())])
         del feat
         # 調教は予想するレースの分だけ（直近60日あれば足りる。全期間だと数分かかる）
         since = (tgt["date"].min() - pd.Timedelta(days=70)).strftime("%Y-%m-%d")
@@ -182,6 +210,26 @@ class Predictor:
         tgt["p_top3"] = pred["p_top3"].to_numpy()
         tgt["score"] = pred["score"].to_numpy()
         return tgt
+
+    def set_track(self, feat: pd.DataFrame, track: dict[str, str]) -> pd.DataFrame:
+        """発表された馬場状態（{race_id: 良/稍重/重/不良}）を特徴量に入れ、そのレースの予想を計算し直す。"""
+        ids = [r for r, c in track.items() if c in TRACK_CONDITIONS]
+        if not ids or feat.empty:
+            return feat
+        feat = feat.copy()
+        m = feat["race_id"].isin(ids)
+        cond = feat.loc[m, "race_id"].map(track)
+        feat.loc[m, "track_condition"] = cond
+        for col in TRACK_COLS:
+            alt = [f"{col}@{c}" for c in TRACK_CONDITIONS]
+            if all(a in feat for a in alt):
+                vals = [feat.loc[i, f"{col}@{c}"] for i, c in zip(cond.index, cond)]
+                feat.loc[m, col] = vals
+        pred = self.model.predict(feat[m])
+        feat.loc[m, "p_win"] = pred["p_win"].to_numpy()
+        feat.loc[m, "p_top3"] = pred["p_top3"].to_numpy()
+        feat.loc[m, "score"] = pred["score"].to_numpy()
+        return feat
 
     # -------------------------------------------------------------- 1レース
     def predict_race(self, date: str, venue: str, race_no: int, budget: float = 10000,

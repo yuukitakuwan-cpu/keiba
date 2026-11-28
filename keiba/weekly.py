@@ -76,6 +76,30 @@ def _fill_reserves(cfg: dict, pr: Predictor, summaries: list[dict]) -> None:
                         for b in reserve_bets(L, odds, rt)]
 
 
+def _fetch_track(pr: Predictor, cards: list[dict]) -> dict[str, str]:
+    """発表された馬場状態を取る。芝・ダートと会場ごとに1レースだけ出馬表を見て（取得は数回）、同じ会場・同じ馬場の
+    全レースに当てはめる。見るのはこれから走るレースのうち一番早いもの（途中で発表が変わることがあるため）。"""
+    now = dt.datetime.now().strftime("%H:%M")
+    groups: dict = {}
+    for c in cards:
+        r = c["race"]
+        groups.setdefault((r.get("venue"), r.get("surface")), []).append(r)
+    out: dict[str, str] = {}
+    for (_v, _s), rs in groups.items():
+        rs = sorted(rs, key=lambda r: r.get("start_time") or "99:99")
+        pick = next((r for r in rs if (r.get("start_time") or "99:99") >= now), rs[-1])
+        try:
+            card = pr.col.fetch_racecard(pick["race_id"], pick.get("date"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("馬場状態を取得できませんでした %s: %s", pick["race_id"], e)
+            continue
+        tc = card["race"].get("track_condition")
+        if tc:
+            for r in rs:
+                out[r["race_id"]] = tc
+    return out
+
+
 def _explain_all(cfg: dict, pr: Predictor, cards: list[dict], feat: pd.DataFrame, date: str, budget: int,
                  engine) -> tuple[list[str], list[dict]]:
     texts, summaries = [], []
@@ -176,7 +200,17 @@ def refresh_odds(date: str, cfg: dict | None = None, budget: int = 10000) -> Pat
             return _auto_predict(date, cfg, budget, fetch_results=False)
         if cache.get("ctx"):
             pr.ctx = cache["ctx"]
-        texts, summaries = _explain_all(cfg, pr, cache["cards"], cache["feat"], date, budget, pr.engine)
+        cards, feat = cache["cards"], cache["feat"]
+        # 発表された馬場状態を予想に入れる（発表前なら何もしない）
+        write_status(cfg, date, "馬場状態を確認")
+        track = _fetch_track(pr, cards)
+        if track:
+            feat = pr.set_track(feat, track)
+            for c in cards:
+                if c["race"]["race_id"] in track:
+                    c["race"]["track_condition"] = track[c["race"]["race_id"]]
+            log.info("馬場状態を反映：%s", sorted(set(track.values())))
+        texts, summaries = _explain_all(cfg, pr, cards, feat, date, budget, pr.engine)
         if not cache.get("ctx"):  # 古いキャッシュには集計が無いので、今回作った分を足しておく
             pd.to_pickle({**cache, "ctx": pr.ctx}, cp)
         out = _write_day(cfg, date, pr.model.version, budget, texts, summaries)
