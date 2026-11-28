@@ -114,6 +114,32 @@ h4 {margin-top: 1.4rem !important; padding-bottom: .25rem; border-bottom: 2px so
 .res-line b {display:inline-block; min-width:1.6rem; text-align:center; border-radius:.2rem; padding:0 .25rem;
              background:rgba(137,135,129,.18); margin-right:.15rem;}
 .sp {height: 1.75rem;}
+/* 会場別：大きな買い目カード */
+.bt-head {font-size:1.05rem; margin:.9rem 0 .2rem; display:flex; gap:.4rem; align-items:baseline; flex-wrap:wrap;}
+.bt-head b {font-size:1.35rem;}
+.bt-sum {margin-left:auto; font-weight:700; font-variant-numeric:tabular-nums;}
+.bt-wrap {display:grid; grid-template-columns:repeat(auto-fill, minmax(16rem, 1fr)); gap:.7rem; margin-bottom:.4rem;}
+.bt {border:2px solid #2a78d6; border-radius:.8rem; padding:.7rem .9rem; background:rgba(42,120,214,.05);}
+.bt.hit {border-color:#0ca30c; background:rgba(12,163,12,.08);}
+.bt.miss {border-color:#b9b6ad; background:rgba(137,135,129,.07); opacity:.85;}
+.bt-top {display:flex; align-items:center; gap:.4rem; margin-bottom:.4rem;}
+.bt-type {background:#2a78d6; color:#fff; font-weight:800; padding:.15rem .7rem; border-radius:999px; font-size:1rem;}
+.bt.hit .bt-type {background:#0a7d0a;} .bt.miss .bt-type {background:#7d7a72;}
+.bt-tag {border:1px solid #b7791f; color:#8a5a12; border-radius:999px; padding:0 .5rem; font-size:.8rem; font-weight:700;}
+.bt-race {margin-left:auto; font-weight:700; color:#4f4d48;}
+.bt-combo {display:flex; align-items:flex-start; gap:.3rem; flex-wrap:wrap; margin:.2rem 0 .5rem;}
+.bt-h {display:flex; flex-direction:column; align-items:center; min-width:3.2rem;}
+.bt-n {font-size:2rem; font-weight:900; line-height:1.1; border:2.5px solid #1d1c1a; border-radius:.35rem;
+       min-width:2.8rem; text-align:center; background:#fff; color:#1d1c1a; font-variant-numeric:tabular-nums;}
+.bt-nm {font-size:.8rem; margin-top:.2rem; max-width:6.5rem; text-align:center; line-height:1.25; word-break:break-all;}
+.bt-sep {font-size:1.4rem; font-weight:800; padding-top:.35rem; color:#4f4d48;}
+.bt-bottom {display:flex; align-items:baseline; gap:.6rem; flex-wrap:wrap; border-top:1px dashed rgba(137,135,129,.5);
+            padding-top:.4rem;}
+.bt-amt {font-size:1.5rem; font-weight:900; font-variant-numeric:tabular-nums;}
+.bt-odds {color:#4f4d48; font-weight:700;}
+.bt-wait {margin-left:auto; color:#4f4d48;}
+.bt-res {margin-left:auto; font-weight:800;}
+.bt.hit .bt-res {color:#0a7d0a;}
 @media (max-width: 640px) {
   .sp {display: none;}
   html, body, [class*="css"] {font-size: 15px;}
@@ -408,7 +434,7 @@ with st.sidebar:
             st.rerun()
 
 # 画面の切り替え：選んだ画面のコードだけを動かす（st.tabs は全タブを毎回計算するため遅い）
-PAGES = ["📋 今日の予想", "🔍 レース詳細", "🧮 損しない買い方", "🏁 レース結果", "🎯 成績と目標", "📊 データ分析",
+PAGES = ["📋 今日の予想", "🏟️ 会場別", "🔍 レース詳細", "🧮 損しない買い方", "🏁 レース結果", "🎯 成績と目標", "📊 データ分析",
          "⚙️ データ・モデル"]
 if "page" not in st.session_state:
     _qp = st.query_params.get("p")
@@ -683,6 +709,131 @@ if PAGE == "📋 今日の予想":
                 st.dataframe(hdf.sort_values("日付", ascending=False), hide_index=True, use_container_width=True,
                              column_config={"購入額": YEN, "払戻": YEN, "回収率": PCT})
             st.caption("オッズ入りモデルの勝率が無い古い予想の日は、買い候補が出ないため数に入りません。")
+
+# ======================================================================= 会場別（1日・1会場の全レース）
+def big_tickets_html(race: dict, bets: list, result: dict | None, names: dict) -> str:
+    """大きく見やすい買い目カード（1点＝1枚）。馬番の下に馬名、金額と結果を大きく表示。"""
+    pay = {}
+    if result is not None:
+        pr = result["pay"]
+        pay = {(b, str(c)): p for b, c, p in zip(pr["bet_type"], pr["combination"], pr["payout"])}
+    out = []
+    for b in bets:
+        bt, combo, amt = b["券種"], str(b["買い目"]), int(b.get("金額") or 0)
+        sep = "→" if bt in ("馬単", "三連単") else "－"
+        nums = combo.split("-")
+        horses = "".join(f'<div class="bt-h"><div class="bt-n">{n}</div><div class="bt-nm">{names.get(int(n), "")}</div></div>'
+                         + (f'<div class="bt-sep">{sep}</div>' if i < len(nums) - 1 else "")
+                         for i, n in enumerate(nums))
+        got = pay.get((bt, combo), 0) * amt / 100 if result is not None else None
+        if got is None:
+            state, foot = "", '<span class="bt-wait">結果待ち</span>'
+        elif got > 0:
+            state, foot = " hit", f'<span class="bt-res">的中　払戻 {got:,.0f}円</span>'
+        else:
+            state, foot = " miss", '<span class="bt-res">ハズレ</span>'
+        tag = '<span class="bt-tag">準候補</span>' if b.get("区分") == "準候補" else ""
+        odds = f'{b["オッズ"]:.1f}倍' if b.get("オッズ") else ""
+        out.append(
+            f'<div class="bt{state}"><div class="bt-top"><span class="bt-type">{bt}</span>{tag}'
+            f'<span class="bt-race">{race.get("venue", "")}{race.get("race_no", "")}R</span></div>'
+            f'<div class="bt-combo">{horses}</div>'
+            f'<div class="bt-bottom"><span class="bt-amt">{amt:,}円</span><span class="bt-odds">{odds}</span>{foot}</div></div>')
+    return '<div class="bt-wrap">' + "".join(out) + "</div>"
+
+
+if PAGE == "🏟️ 会場別":
+    from keiba.dayplan import allocate_day, day_reserves, day_rule, settle, split_day
+    vrule = day_rule(CFG)
+    vfiles = prediction_files()
+    if not vfiles:
+        st.info("予想がまだありません。『今日の予想』で予想を作ってください。")
+    else:
+        vdates = sorted(vfiles, reverse=True)
+        today_s = str(dt.date.today())
+        v1, v2, v3 = st.columns([1.3, 2.5, 1.3], vertical_alignment="bottom")
+        vdate = v1.selectbox("開催日", vdates, index=vdates.index(today_s) if today_s in vdates else 0, key="v_date")
+        vdata = json.loads(vfiles[vdate].read_text(encoding="utf-8"))
+        vraces = vdata["races"]
+        vvenues = sorted({r["race"].get("venue") for r in vraces if r["race"].get("venue")})
+        vsel = v2.segmented_control("会場", vvenues, default=vvenues[0] if vvenues else None, key=f"v_venue_{vdate}")
+        vbudget = v3.number_input("この日の予算（円）", 100, 10_000_000, int(st.session_state.get("day_budget", 10000)),
+                                  1000, key="v_budget", help="『今日の予想』と同じ配り方で、1日の予算を全会場の買い目に配ります")
+        if not vsel:
+            st.info("会場を選んでください。")
+        else:
+            # 金額は1日全体で配る（今日の予想と同じ）→ この会場の分だけを表示
+            buys, _, skips = split_day(vraces, vrule)
+            plan = allocate_day(buys, vbudget, vrule, day_reserves(vraces))
+            vres = race_results(tuple(r["race"].get("race_id") for r in vraces))
+            plan = settle(plan, vres)
+            mine = [r for r in vraces if r["race"].get("venue") == vsel]
+            mine.sort(key=lambda r: int(r["race"].get("race_no") or 0))
+            ids = {r["race"]["race_id"] for r in mine}
+            vp = plan[plan["race_id"].isin(ids)] if len(plan) else plan
+            done = vp[vp["結果"] != "結果待ち"] if len(vp) else vp
+
+            k = [st.grid(4, min_column_width=150)] * 4  # スマホでは2列×2段に折り返す
+            k[0].metric("レース", f"{len(mine)} R", border=True)
+            k[1].metric("買うレース", f"{vp['race_id'].nunique() if len(vp) else 0} R", border=True)
+            k[2].metric("この会場の金額", f"{int(vp['金額'].sum()) if len(vp) else 0:,} 円", border=True)
+            if len(done):
+                g = float(done["払戻"].sum()) - float(done["金額"].sum())
+                k[3].metric("結果（確定分）", f"{g:+,.0f} 円（{done['払戻'].sum() / done['金額'].sum():.0%}）", border=True)
+            else:
+                k[3].metric("結果（確定分）", "—", border=True)
+            st.caption(f"{vdate} {vsel}｜予想 {vdata.get('created_at', '-').replace('T', ' ')}｜"
+                       "オッズは締切まで動くので、買う前に『今日の予想』で『オッズを更新』してください。")
+
+            # ---- この会場の買い目（大きく）
+            st.markdown(f"#### {vsel}の買い目")
+            if vp.empty:
+                st.success("この会場は買い目がありません（すべて見送り）。")
+            else:
+                for r in mine:
+                    rid = r["race"]["race_id"]
+                    rb = vp[vp["race_id"] == rid]
+                    if rb.empty:
+                        continue
+                    race = r["race"]
+                    names = {int(h["馬番"]): h.get("馬名") or "" for h in r["horses"]}
+                    st.markdown(f'<div class="bt-head"><b>{race.get("race_no")}R</b>　{race.get("start_time") or ""}　'
+                                f'{race.get("race_name") or ""}<span class="bt-sum">{len(rb)}点・{int(rb["金額"].sum()):,}円'
+                                f'</span></div>', unsafe_allow_html=True)
+                    st.markdown(big_tickets_html(race, rb.to_dict("records"), vres.get(rid), names),
+                                unsafe_allow_html=True)
+
+            # ---- 全レースの予想（1Rから順に）
+            st.markdown(f"#### {vsel}の全レース")
+            only_top = st.toggle("各レースの予想5位までを表示（オフで全頭）", value=True, key="v_top5")
+            for r in mine:
+                race, rid = r["race"], r["race"]["race_id"]
+                rb = vp[vp["race_id"] == rid] if len(vp) else vp
+                res = vres.get(rid)
+                with st.container(border=True):
+                    badge_ = decision_badge("購入候補あり" if len(rb) else "見送り推奨")
+                    st.markdown(
+                        f'<div class="rc-head"><span class="rc-no">{race.get("race_no")}R</span>'
+                        f'<span>{race.get("start_time") or ""}</span><span class="rc-name">{race.get("race_name") or ""}</span>'
+                        f'{badge_}{upset_badge((r.get("upset") or {}).get("スコア"))}</div>'
+                        f'<div class="rc-sub">{race.get("surface") or ""}{race.get("distance") or ""}m・'
+                        f'{race.get("field_size") or "?"}頭・{race.get("class_code") or ""}・'
+                        f'{(r.get("pace") or {}).get("ペース") or ""}ペース予想</div>', unsafe_allow_html=True)
+                    if res is not None:
+                        st.markdown(result_line(res, pd.DataFrame(r["horses"])), unsafe_allow_html=True)
+                    if len(rb):
+                        st.markdown(f"**買い目 {len(rb)}点・{int(rb['金額'].sum()):,}円**：" + "、".join(
+                            f"{x['券種']} {str(x['買い目']).replace('-', '－')}（{int(x['金額']):,}円）"
+                            for _, x in rb.iterrows()))
+                    else:
+                        reason = skips.loc[skips["race_id"] == rid, "理由"]
+                        st.caption("見送り：" + (reason.iloc[0] if len(reason) else "買い目なし"))
+                    if r.get("horses"):
+                        hv = horse_view(pd.DataFrame(r["horses"]), res)
+                        if only_top:
+                            hv = hv[hv["予想"] <= 5]
+                        st.dataframe(hv, hide_index=True, column_config=HORSE_VIEW_CFG,
+                                     height=38 + 35 * len(hv))
 
 # ======================================================================= レース詳細
 if PAGE == "🔍 レース詳細":
