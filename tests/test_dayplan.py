@@ -108,3 +108,10 @@ def test_allocate_day_adds_reserves_on_thin_days():
     assert (plan["区分"] == "買い候補").sum() == 1 and (plan["区分"] == "準候補").sum() == 2
     assert (plan.loc[plan["区分"] == "準候補", "金額"] == 100).all()
     assert len(allocate_day(buys, 10000, {**rule, "min_per_day": 0}, day_reserves([r, r2]))) == 1
+
+
+def test_started_races_are_not_bought():
+    r = race("202605050607", [(1, 0.30, 5.0)])
+    r["started"] = True
+    buys, _, skips = split_day([r], RULE)
+    assert buys.empty and "発走済み" in skips["理由"].iloc[0]

@@ -33,3 +33,15 @@ def test_parse_shutuba_reads_new_track_and_weather_format():
     </body></html>"""
     r = parse_shutuba(html, "202605050701", "2026-11-28")["race"]
     assert r["track_condition"] == "稍重" and r["weather"] == "雨"
+
+
+def test_parse_shutuba_reads_turf_track_in_item03():
+    from keiba.parsers.racecard import parse_shutuba
+    html = """<html><body><div class="RaceName">ジャパンC</div>
+    <div class="RaceData01">15:40発走 /<span> 芝2400m</span> 左&nbsp;C
+    / <span class="Icon_Weather02 Icon_W01" role="img" aria-label="晴" title="晴"></span>
+    <span class="Item03"> 良</span><span class="Item05">/ 直線：中横風</span></div>
+    <div class="RaceData02"><span>5回</span><span>東京</span><span>8日目</span><span>オープン</span><span>18頭</span></div>
+    </body></html>"""
+    r = parse_shutuba(html, "202605050812", "2026-11-29")["race"]
+    assert r["track_condition"] == "良" and r["weather"] == "晴" and r["surface"] == "芝"

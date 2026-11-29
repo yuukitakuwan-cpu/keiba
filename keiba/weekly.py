@@ -115,8 +115,15 @@ def _explain_all(cfg: dict, pr: Predictor, cards: list[dict], feat: pd.DataFrame
         save_predictions(engine, feat[feat["race_id"] == rid], p, pr.model.version)
         texts.append(format_text(p))
         summaries.append(to_summary(p))
+    # 当日に作り直したとき、もう発走したレースは買えないので印を付ける（買い目に入れない）
+    now = dt.datetime.now()
+    if date == now.date().isoformat():
+        for s in summaries:
+            st = s["race"].get("start_time")
+            if st and st <= now.strftime("%H:%M"):
+                s["started"] = True
     write_status(cfg, date, "準候補を確認", len(cards), len(cards))
-    _fill_reserves(cfg, pr, summaries)
+    _fill_reserves(cfg, pr, [s for s in summaries if not s.get("started")])
     return texts, summaries
 
 

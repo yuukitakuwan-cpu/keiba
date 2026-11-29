@@ -44,7 +44,8 @@ def split_day(races: list[dict], rule: dict) -> tuple[pd.DataFrame, pd.DataFrame
         race = r.get("race") or {}
         base = {"race_id": race.get("race_id"), "発走": race.get("start_time") or "", "レース": _label(race)}
         horses = pd.DataFrame(r.get("horses") or [])
-        usable = r.get("basis") == "market" and not horses.empty and "買い目用勝率" in horses
+        usable = (r.get("basis") == "market" and not horses.empty and "買い目用勝率" in horses
+                  and not r.get("started"))
         if usable:
             h = horses.dropna(subset=["買い目用勝率", "単勝オッズ"])
             p, o = h["買い目用勝率"].astype(float), h["単勝オッズ"].astype(float)
@@ -75,7 +76,9 @@ def split_day(races: list[dict], rule: dict) -> tuple[pd.DataFrame, pd.DataFrame
                                   "今のオッズ": float(o[i]), "買いになるオッズ": math.ceil(need * 10) / 10,
                                   "期待値": float(ev[i])})
         if not any(b["race_id"] == base["race_id"] for b in buys):
-            if not usable:
+            if r.get("started"):
+                reason = "予想を作った時点で発走済み（買えないため買い目に入れていません）"
+            elif not usable:
                 reason = r.get("reason") or "オッズ入りモデルが使えないため判断できません"
                 notes = r.get("notes") or []
                 if notes:
@@ -106,7 +109,7 @@ def day_reserves(races: list[dict]) -> pd.DataFrame:
     rows = []
     for r in races:
         race = r.get("race") or {}
-        if r.get("basis") != "market":
+        if r.get("basis") != "market" or r.get("started"):
             continue
         names = {int(h["馬番"]): h.get("馬名") for h in (r.get("horses") or []) if h.get("馬番") is not None}
         base = {"race_id": race.get("race_id"), "発走": race.get("start_time") or "", "レース": _label(race)}

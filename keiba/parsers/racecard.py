@@ -42,11 +42,13 @@ def parse_shutuba(html: str, race_id: str, date: str | None = None) -> dict:
             if w is not None and (w.get("aria-label") or w.get("title")):
                 weather = w.get("aria-label") or w.get("title")
         if track is None:
-            it = rd1.select_one(".Item04")
-            t = norm(it.get_text(" ", strip=True)) if it is not None else ""
-            m = re.fullmatch(r"(?:馬場\s*:\s*)?(良|稍重|重|不良|稍|不)", t)
-            if m:
-                track = {"稍": "稍重", "不": "不良"}.get(m.group(1), m.group(1))
+            # 芝は Item03、ダートは Item04 に入る（どちらでも拾う）
+            for it in rd1.select("[class^=Item0]"):
+                t = norm(it.get_text(" ", strip=True))
+                m = re.fullmatch(r"(?:馬場\s*:\s*)?(良|稍重|重|不良|稍|不)", t)
+                if m:
+                    track = {"稍": "稍重", "不": "不良"}.get(m.group(1), m.group(1))
+                    break
     m = re.search(r"(\d{1,2}:\d{2})発走", d1)
     start_time = m.group(1) if m else None
     cls = normalize_class(d2)
