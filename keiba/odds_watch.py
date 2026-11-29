@@ -38,8 +38,8 @@ def _races(col: Collector, date: str) -> list[dict]:
 
 
 def save_snapshot(col: Collector, race_id: str, label: str, start_time: str | None = None,
-                  types: Iterable[int] = SNAPSHOT_TYPES) -> int:
-    rows = col.fetch_odds(race_id, types, cache=False)
+                  types: Iterable[int] = SNAPSHOT_TYPES, date: str | None = None) -> int:
+    rows = col.fetch_odds(race_id, types, cache=False, date=date)
     now = dt.datetime.now()
     recs = [{"race_id": race_id, "bet_type": r["bet_type"], "combination": r["combination"], "label": label,
              "odds": r.get("odds"), "odds_max": r.get("odds_max"), "popularity": r.get("popularity"),
@@ -59,14 +59,18 @@ def snapshot_day(date: str | None = None, label: str = "朝", cfg: dict | None =
         d = dt.date.today() + dt.timedelta(days=1 if label == "前日" else 0)
         date = d.isoformat()
     races = _races(col, date)
-    n = sum(save_snapshot(col, r["race_id"], label, r["start_time"]) for r in races)
+    n = sum(save_snapshot(col, r["race_id"], label, r["start_time"], date=date) for r in races)
     log.info("%s %s：%d レース・%d 行を保存", date, label, len(races), n)
     return {"date": date, "label": label, "races": len(races), "rows": n}
 
 
 def watch_day(date: str | None = None, cfg: dict | None = None, poll_sec: int = 60,
-              now_fn=dt.datetime.now, sleep_fn=time.sleep) -> dict:
-    """当日、各レースの発走30分前・10分前にオッズを保存する。最終レースの発走時刻を過ぎたら終わる。"""
+              now_fn=dt.datetime.now, sleep_fn=time.sleep, recheck: bool = True) -> dict:
+    """当日、各レースの発走30分前・10分前にオッズを保存する。最終レースの発走時刻を過ぎたら終わる。
+
+    recheck=True なら、10分前のときにそのレースを最新オッズで判断し直し、新しく買いになった買い目を
+    その日の予想に足す（keiba.weekly.late_recheck。前に出した買い目は消さない）。
+    """
     cfg = cfg or load_config()
     col = Collector(cfg)
     date = date or dt.date.today().isoformat()
@@ -83,17 +87,26 @@ def watch_day(date: str | None = None, cfg: dict | None = None, poll_sec: int = 
             due.append((start - dt.timedelta(minutes=mins), start, label, r))
     due.sort(key=lambda x: x[0])
     done: set = set()
-    saved = 0
+    saved = added = 0
+    pr = None
     while len(done) < len(due):
         now = now_fn()
         for i, (at, start, label, r) in enumerate(due):
             if i in done or now < at:
                 continue
             if now <= start:  # 発走後に取っても意味が無いので飛ばす
-                save_snapshot(col, r["race_id"], label, r["start_time"])
+                save_snapshot(col, r["race_id"], label, r["start_time"], date=date)
                 saved += 1
                 log.info("%s %s のオッズを保存", r["race_id"], label)
+                if recheck and label == "10分前":
+                    try:
+                        from .predict import Predictor
+                        from .weekly import late_recheck
+                        pr = pr or Predictor(cfg, collector=col)
+                        added += len(late_recheck(date, r["race_id"], cfg, pr))
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("直前の見直しに失敗 %s: %s", r["race_id"], e)
             done.add(i)
         if len(done) < len(due):
             sleep_fn(poll_sec)
-    return {"date": date, "saved": saved, "planned": len(due)}
+    return {"date": date, "saved": saved, "planned": len(due), "added": added}

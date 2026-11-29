@@ -132,6 +132,7 @@ class Predictor:
         # 過去データから作る小さな集計（コース別の履歴・波乱率）。その日の分は保存して、オッズ更新で使い回す
         self.ctx: dict = {"course": {}, "surf_upset": None, "class_upset": {}}
         self.lazy_reserve = False
+        self._cur_date: str | None = None
         self._reserve_pending: float | None = None
 
     @property
@@ -246,6 +247,7 @@ class Predictor:
                 odds_rows: pd.DataFrame | None = None) -> RacePrediction:
         race = card["race"]
         race_id = race["race_id"]
+        self._cur_date = race.get("date")
         rows = feat[feat["race_id"] == race_id].sort_values("horse_no").copy()
         notes = []
 
@@ -253,7 +255,7 @@ class Predictor:
         if odds_rows is None and live_odds:
             # 単勝だけで買う設定なら単勝オッズだけ取る（1レース数秒。5券種だと15秒以上かかる）
             types = (1,) if self.strategy == "market_win" else LIVE_ODDS_TYPES
-            odds_rows = pd.DataFrame(self.col.fetch_odds(race_id, types, cache=False))
+            odds_rows = pd.DataFrame(self.col.fetch_odds(race_id, types, cache=False, date=race.get("date")))
         odds_status = "なし"
         mk: dict = {}
         if odds_rows is not None and len(odds_rows):
@@ -372,7 +374,8 @@ class Predictor:
                         or (not self.lazy_reserve and bt == rtype and best >= RESERVE["axis_ev"]))
             have = set(odds_rows["bet_type"]) if odds_rows is not None and len(odds_rows) else set()
             need = [t for t, bt in ((2, "複勝"), (5, "ワイド"), (7, "三連複")) if wanted(bt) and bt not in have]
-            extra = pd.DataFrame(self.col.fetch_odds(race_id, need, cache=False)) if (need and live_odds) else None
+            extra = (pd.DataFrame(self.col.fetch_odds(race_id, need, cache=False, date=self._cur_date))
+                     if (need and live_odds) else None)
             parts = [x for x in (odds_rows, extra) if x is not None and len(x)]
             if parts:
                 for bt, m in odds_from_rows(pd.concat(parts, ignore_index=True)).items():

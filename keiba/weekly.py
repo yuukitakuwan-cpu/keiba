@@ -66,7 +66,7 @@ def _fill_reserves(cfg: dict, pr: Predictor, summaries: list[dict]) -> None:
         return
     for s in pend[:2 * need + 2]:
         rid = s["race"]["race_id"]
-        rows = pr.col.fetch_odds(rid, (code,), cache=False)
+        rows = pr.col.fetch_odds(rid, (code,), cache=False, date=s["race"].get("date"))
         odds = {(x["bet_type"], x["combination"]): float(x["odds"]) for x in rows if x.get("odds")}
         h = [x for x in s.get("horses") or [] if x.get("単勝オッズ") and x.get("買い目用勝率") is not None]
         L = {"no": [int(x["馬番"]) for x in h], "pw": [float(x["買い目用勝率"]) for x in h],
@@ -381,3 +381,59 @@ def _write(cfg, today, lines) -> Path:
     out.write_text("\n".join(lines), encoding="utf-8")
     log.info("レポート: %s", out)
     return out
+
+
+# ------------------------------------------------------------------ 発走直前の見直し
+def late_recheck(date: str, race_id: str, cfg: dict | None = None, pr: Predictor | None = None,
+                 budget: int = 10000) -> list[dict]:
+    """発走10分前ごろに、そのレースを最新オッズ（と発表された馬場）で判断し直し、新しく買いになった買い目を足す。
+
+    前に出していた買い目は消さない（もう買っているかもしれないため）。足した買い目には「直前追加」の印を付ける。
+    返り値は足した買い目。
+    """
+    cfg = cfg or load_config()
+    cp = day_cache_path(cfg, date)
+    jp = report_dir(cfg) / f"predictions_{date}.json"
+    if not cp.exists() or not jp.exists():
+        return []
+    cache = pd.read_pickle(cp)
+    pr = pr or Predictor(cfg)
+    if cache["model"] != pr.model.version:
+        return []
+    if cache.get("ctx"):
+        pr.ctx = cache["ctx"]
+    card = next((c for c in cache["cards"] if c["race"]["race_id"] == race_id), None)
+    if card is None:
+        return []
+    feat = cache["feat"][cache["feat"]["race_id"] == race_id]
+    try:
+        fresh = pr.col.fetch_racecard(race_id, date)
+        tc = fresh["race"].get("track_condition")
+        if tc:
+            feat = pr.set_track(feat, {race_id: tc})
+            card = {**card, "race": {**card["race"], "track_condition": tc}}
+    except Exception as e:  # noqa: BLE001
+        log.warning("馬場状態を確認できませんでした %s: %s", race_id, e)
+    p = pr.explain(card, feat, budget=budget)
+    new = to_summary(p)
+    data = json.loads(jp.read_text(encoding="utf-8"))
+    races = data["races"]
+    i = next((k for k, s in enumerate(races) if s["race"]["race_id"] == race_id), None)
+    old = races[i] if i is not None else {"bets": []}
+    have = {(b.get("券種"), str(b.get("買い目"))) for b in old.get("bets") or []}
+    added = [{**b, "直前追加": True} for b in new.get("bets") or [] if (b.get("券種"), str(b.get("買い目"))) not in have]
+    merged = {**new, "bets": list(old.get("bets") or []) + added,
+              "late_checked_at": dt.datetime.now().strftime("%H:%M")}
+    if old.get("started"):
+        merged["started"] = True
+    if i is None:
+        races.append(merged)
+    else:
+        races[i] = merged
+    tmp = jp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(jp)
+    if added:
+        log.info("%s 直前の見直しで %d 点を追加：%s", race_id, len(added),
+                 "、".join(f"{b['券種']} {b['買い目']}" for b in added))
+    return added

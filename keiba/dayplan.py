@@ -14,7 +14,7 @@ import math
 import numpy as np
 import pandas as pd
 
-BUY_COLUMNS = ["race_id", "発走", "レース", "券種", "買い目", "馬番", "馬名", "勝率", "オッズ", "期待値", "ケリー"]
+BUY_COLUMNS = ["race_id", "発走", "レース", "券種", "買い目", "馬番", "馬名", "勝率", "オッズ", "期待値", "ケリー", "直前"]
 TYPE_ORDER = {"単勝": 0, "複勝": 1, "ワイド": 2, "馬連": 3, "三連複": 4}
 
 
@@ -62,13 +62,15 @@ def split_day(races: list[dict], rule: dict) -> tuple[pd.DataFrame, pd.DataFrame
                                  "馬名": names.get(ax, ""), "勝率": tp, "オッズ": to,
                                  "期待値": float(t.get("期待値") or tp * to),
                                  "ケリー": float(t["ケリー"]) if t.get("ケリー") is not None
-                                 else (max(0.0, (tp * to - 1) / (to - 1)) if to > 1 else 0.0)})
+                                 else (max(0.0, (tp * to - 1) / (to - 1)) if to > 1 else 0.0),
+                                 "直前": bool(t.get("直前追加"))})
             else:
                 for i in h.index[ok & (ev >= rule["min_ev"])]:
                     buys.append({**base, "券種": "単勝", "買い目": str(int(h.at[i, "馬番"])), "馬番": int(h.at[i, "馬番"]),
                                  "馬名": h.at[i, "馬名"], "勝率": float(p[i]), "オッズ": float(o[i]),
                                  "期待値": float(ev[i]),
-                                 "ケリー": max(0.0, (p[i] * o[i] - 1) / (o[i] - 1)) if o[i] > 1 else 0.0})
+                                 "ケリー": max(0.0, (p[i] * o[i] - 1) / (o[i] - 1)) if o[i] > 1 else 0.0,
+                                 "直前": False})
             for i in h.index[ok & (ev < rule["min_ev"]) & (ev >= rule["watch_ev"])]:
                 need = rule["min_ev"] / float(p[i])
                 if need <= rule["max_odds"]:
@@ -131,7 +133,13 @@ def allocate_day(buys: pd.DataFrame, budget: float, rule: dict, reserves: pd.Dat
     区分列（買い候補 / 準候補）を付けて返す。
     """
     unit = rule["unit"]
-    main = _allocate_main(buys, budget, rule)
+    # 直前の見直しで足した買い目は、前に配った金額を変えないように、予算の残りから配る
+    late_m = buys["直前"].fillna(False).astype(bool) if "直前" in buys and len(buys) else pd.Series(False, index=buys.index)
+    main = _allocate_main(buys[~late_m], budget, rule)
+    if late_m.any():
+        left = budget - (int(main["金額"].sum()) if len(main) else 0)
+        late = _allocate_main(buys[late_m], left, rule).assign(区分="直前追加")
+        main = _sort(pd.concat([main, late], ignore_index=True)) if len(late) else main
     if reserves is None or reserves.empty or len(main) >= rule.get("min_per_day", 0) or budget < unit:
         return main
     have = set(zip(main["race_id"], main["券種"], main["買い目"]))

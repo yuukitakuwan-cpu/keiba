@@ -38,13 +38,15 @@ def test_watch_day_saves_30_and_10_minutes_before(monkeypatch):
         {"race_id": "A", "start_time": "10:00"}, {"race_id": "B", "start_time": "10:30"}])
     saved = []
     monkeypatch.setattr(odds_watch, "save_snapshot",
-                        lambda col, rid, label, st: saved.append((rid, label, clock[0].strftime("%H:%M"))) or 1)
+                        lambda col, rid, label, st, date=None: saved.append((rid, label, clock[0].strftime("%H:%M")))
+                        or 1)
     clock = [dt.datetime(2026, 11, 28, 9, 0)]
 
     def sleep(sec):
         clock[0] += dt.timedelta(seconds=sec)
 
-    r = odds_watch.watch_day("2026-11-28", cfg={}, poll_sec=60, now_fn=lambda: clock[0], sleep_fn=sleep)
+    r = odds_watch.watch_day("2026-11-28", cfg={}, poll_sec=60, now_fn=lambda: clock[0], sleep_fn=sleep,
+                             recheck=False)
     assert saved == [("A", "30分前", "09:30"), ("A", "10分前", "09:50"),
                      ("B", "30分前", "10:00"), ("B", "10分前", "10:20")]
     assert r["saved"] == 4

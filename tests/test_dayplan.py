@@ -115,3 +115,15 @@ def test_started_races_are_not_bought():
     r["started"] = True
     buys, _, skips = split_day([r], RULE)
     assert buys.empty and "発走済み" in skips["理由"].iloc[0]
+
+
+def test_late_additions_use_leftover_budget():
+    r = race("202605050608", [(1, 0.30, 5.0), (2, 0.25, 6.0)])
+    r["bets"] = [{"券種": "単勝", "買い目": "1", "軸": 1, "推定確率": 0.30, "オッズ": 5.0, "期待値": 1.5, "ケリー": 0.125},
+                 {"券種": "単勝", "買い目": "2", "軸": 2, "推定確率": 0.25, "オッズ": 6.0, "期待値": 1.5, "ケリー": 0.1,
+                  "直前追加": True}]
+    buys, _, _ = split_day([r], {**RULE, "min_per_day": 0})
+    plan = allocate_day(buys, 10000, {**RULE, "min_per_day": 0}).set_index("買い目")
+    early_only = allocate_day(buys[~buys["直前"]], 10000, {**RULE, "min_per_day": 0}).set_index("買い目")
+    assert plan.at["1", "金額"] == early_only.at["1", "金額"]  # 前の買い目の金額は変わらない
+    assert plan.at["2", "区分"] == "直前追加" and plan["金額"].sum() <= 10000

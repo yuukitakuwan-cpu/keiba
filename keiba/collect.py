@@ -178,9 +178,24 @@ class Collector:
             n += 1
         return n
 
-    def fetch_odds(self, race_id: str, types: Iterable[int], cache: bool) -> list[dict]:
-        """オッズAPIを呼ぶ。cache=True は確定オッズ用（ずっと保存）、False は当日の最新オッズ用。"""
+    def fetch_odds(self, race_id: str, types: Iterable[int], cache: bool, date: str | None = None) -> list[dict]:
+        """オッズAPIを呼ぶ。cache=True は確定オッズ用（ずっと保存）、False は当日の最新オッズ用。
+
+        当日の最新オッズ（cache=False）は、日付が分かれば JRA-VAN の速報オッズを先に使う（回数の制限が無く、
+        発表時刻つき）。取れなかった券種だけ netkeiba から取る。config の odds.live_source で切り替え（jravan / netkeiba）。
+        """
+        types = list(types)
         out = []
+        if not cache and date and self._use_jravan():
+            from .jravan import live
+            try:
+                rows = live.fetch(race_id, date, types, self.cfg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("JRA-VAN の速報オッズで失敗したので netkeiba を使います %s: %s", race_id, e)
+                rows = []
+            got = {r["bet_type"] for r in rows}
+            out.extend(rows)
+            types = [t for t in types if ODDS_TYPES.get(t) not in got]
         now = dt.datetime.now()
         for t in types:
             url = f"{RACE_BASE}/api/api_get_jra_odds.html?race_id={race_id}&type={t}&action=update"
@@ -199,6 +214,13 @@ class Collector:
                 out.append({**r, "race_id": race_id, "status": parsed["status"] or "NG",
                             "official_datetime": parsed["official_datetime"], "fetched_at": now})
         return out
+
+    def _use_jravan(self) -> bool:
+        src = ((self.cfg.get("odds", {}) or {}).get("live_source") or "jravan").lower()
+        if src != "jravan":
+            return False
+        from .jravan import live
+        return live.available()
 
     def _live_odds(self, race_id: str, t: int) -> dict:
         """発売中のオッズ。

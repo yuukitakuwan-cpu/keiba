@@ -121,3 +121,8 @@ weekly:
   # 毎週日曜に「答え合わせ→再学習」の対象にする期間（日）
   lookback_days: 8
   report_dir: data/reports
+
+odds:
+  # 当日の最新オッズの取り方：jravan（JRA-VAN の速報オッズ。回数の制限なし・発表時刻つき）/ netkeiba（1日5回まで、
+  # それを超えると20〜45分前の値）。jravan で取れなかった券種（馬単・三連単など）は netkeiba から取る
+  live_source: jravan

@@ -126,6 +126,7 @@ h4 {margin-top: 1.4rem !important; padding-bottom: .25rem; border-bottom: 2px so
 .bt-type {background:#2a78d6; color:#fff; font-weight:800; padding:.15rem .7rem; border-radius:999px; font-size:1rem;}
 .bt.hit .bt-type {background:#0a7d0a;} .bt.miss .bt-type {background:#7d7a72;}
 .bt-tag {border:1px solid #b7791f; color:#8a5a12; border-radius:999px; padding:0 .5rem; font-size:.8rem; font-weight:700;}
+.bt-tag.bt-late {border-color:#2a78d6; color:#1d5aa6;}
 .bt-race {margin-left:auto; font-weight:700; color:#4f4d48;}
 .bt-combo {display:flex; align-items:flex-start; gap:.3rem; flex-wrap:wrap; margin:.2rem 0 .5rem;}
 .bt-h {display:flex; flex-direction:column; align-items:center; min-width:3.2rem;}
@@ -544,7 +545,7 @@ if PAGE == "📋 今日の予想":
         spent = int(plan["金額"].sum()) if len(plan) else 0
         done = plan[plan["結果"] != "結果待ち"] if len(plan) else plan
         kpis = [("予算", f"{int(day_budget):,} 円"), ("使う額", f"{spent:,} 円"),
-                ("買い候補", f"{int((plan['区分'] == '買い候補').sum()) if len(plan) else 0} 点"
+                ("買い候補", f"{int((plan['区分'] != '準候補').sum()) if len(plan) else 0} 点"
                             + (f"＋準候補 {int((plan['区分'] == '準候補').sum())}" if len(plan) and
                                (plan["区分"] == "準候補").any() else "")),
                 ("見送り", f"{len(skips)} レース")]
@@ -579,14 +580,16 @@ if PAGE == "📋 今日の予想":
         else:
             show = pd.DataFrame({
                 "発走": plan["発走"], "レース": plan["レース"],
-                "券種": plan["券種"] + np.where(plan["区分"] == "準候補", "（準）", ""),
+                "券種": plan["券種"] + np.where(plan["区分"] == "準候補", "（準）",
+                                                np.where(plan["区分"] == "直前追加", "（直前）", "")),
                 "買い目": plan["買い目"].astype(str).str.replace("-", "－"), "軸の馬": plan["馬名"],
                 "金額": plan["金額"], "オッズ": plan["オッズ"],
                 "結果": plan["結果"].map({"的中": "✅ 的中", "ハズレ": "－ ハズレ", "結果待ち": "⏳ 結果待ち"}),
                 "払戻": plan["払戻"]})
             st.dataframe(show, hide_index=True, use_container_width=True, column_config={
                 "オッズ": st.column_config.NumberColumn(format="%.1f 倍"), "金額": YEN, "払戻": YEN,
-                "券種": st.column_config.TextColumn(help="（準）＝準候補。買い候補が少ない日に最低額で足した買い目")})
+                "券種": st.column_config.TextColumn(help="（準）＝準候補。買い候補が少ない日に最低額で足した買い目。"
+                                                       "（直前）＝発走10分前の見直しで最新オッズから新しく買いになった買い目")})
             with st.expander("この表の見方・買い方の説明・詳しい数字"):
                 bt_sum = plan.groupby("券種", sort=False)["金額"].agg(["size", "sum"])
                 st.markdown("\n".join([
@@ -596,6 +599,8 @@ if PAGE == "📋 今日の予想":
                                               for k, v in bt_sum.iterrows()),
                     "- **（準）準候補**：買い候補が少ない日に、最低額で足した買い目。利益を狙うものではなく、"
                     "年によって結果が大きくぶれます（config.yaml の day_plan で変更）。",
+                    "- **（直前）直前追加**：発走10分前に最新オッズで見直して、新しく買いになった買い目。"
+                    "前に出した買い目は消さず、予算の残りから金額を配ります。",
                     "- 複勝・ワイドのオッズは下限の値です。"]))
                 det = plan[["発走", "レース", "区分", "券種", "買い目", "馬番", "勝率", "期待値"]].rename(
                     columns={"馬番": "軸", "勝率": "的中確率"}).copy()
@@ -732,7 +737,8 @@ def big_tickets_html(race: dict, bets: list, result: dict | None, names: dict) -
             state, foot = " hit", f'<span class="bt-res">的中　払戻 {got:,.0f}円</span>'
         else:
             state, foot = " miss", '<span class="bt-res">ハズレ</span>'
-        tag = '<span class="bt-tag">準候補</span>' if b.get("区分") == "準候補" else ""
+        tag = ('<span class="bt-tag">準候補</span>' if b.get("区分") == "準候補" else
+               '<span class="bt-tag bt-late">直前追加</span>' if b.get("区分") == "直前追加" else "")
         odds = f'{b["オッズ"]:.1f}倍' if b.get("オッズ") else ""
         out.append(
             f'<div class="bt{state}"><div class="bt-top"><span class="bt-type">{bt}</span>{tag}'
@@ -948,7 +954,7 @@ if PAGE == "🧮 損しない買い方":
                      help="このレース・この券種の最新オッズを取ります（数秒）"):
             from keiba.collect import Collector
             with st.spinner("オッズを取得しています…"):
-                rows = Collector(CFG).fetch_odds(drid, (TYPE_CODE[btype],), cache=False)
+                rows = Collector(CFG).fetch_odds(drid, (TYPE_CODE[btype],), cache=False, date=dd)
             got = {x["combination"]: float(x["odds"]) for x in rows if x.get("odds")}
             if got:
                 lives[(drid, btype)] = {"odds": got, "at": str(rows[0].get("official_datetime") or "")[5:16]}
