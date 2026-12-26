@@ -315,7 +315,17 @@ class Collector:
     # ---------- 当日の出馬表 ----------
     def fetch_racecard(self, race_id: str, date: str | None = None) -> dict:
         url = f"{RACE_BASE}/race/shutuba.html?race_id={race_id}"
-        return parse_shutuba(self.fetcher.get_html(url, max_age_sec=600), race_id, date)
+        try:
+            html = self.fetcher.get_html(url, max_age_sec=600)
+        except FetchError:
+            # 一時的なエラーのときは、前に取った出馬表を使う
+            from .fetcher import decode_html
+            raw = self.fetcher.read_cache(url)
+            if raw is None:
+                raise
+            log.warning("出馬表の取得に失敗したため、保存済みのものを使います: %s", race_id)
+            html = decode_html(raw)
+        return parse_shutuba(html, race_id, date)
 
     # ---------- まとめて実行 ----------
     def run(self, start, end, *, race_limit=None, horse_limit=None, odds=True,
