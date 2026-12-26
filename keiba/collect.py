@@ -21,7 +21,8 @@ from . import db
 from .config import load_config
 from .constants import ODDS_TYPES
 from .fetcher import FetchError, Fetcher
-from .parsers.horse import parse_horse_profile, parse_jockey_profile, parse_pedigree
+from .parsers.horse import (parse_horse_profile, parse_horse_race_ids, parse_jockey_profile,
+                            parse_pedigree)
 from .parsers.race_result import ParseError, parse_race_result
 from .parsers.racecard import parse_calendar, parse_odds_json, parse_race_ids, parse_shutuba
 
@@ -266,6 +267,50 @@ class Collector:
                 c.execute(update(db.jockeys).where(db.jockeys.c.jockey_id == jid).values(
                     affiliation=p["affiliation"], detail_fetched=True))
         return len(ids)
+
+    # ---------- 出走馬の過去レース ----------
+    def collect_horse_history(self, horse_ids: Iterable[str], max_races: int | None = None) -> dict:
+        """馬ごとの戦績ページから過去のレースIDを読み、まだDBに無いレースの結果を取る。
+
+        大きいレースの前に、出走馬の全戦績（G1や遠征先のレースも）をそろえる用。
+        """
+        horse_ids = list(dict.fromkeys(horse_ids))
+        done = db.done_keys(self.engine, "race", statuses=("done",))
+        todo: list[str] = []
+        for hid in horse_ids:
+            if self.stop_requested:
+                break
+            try:
+                html = self.fetcher.get_html(f"{DB_BASE}/horse/result/{hid}/", max_age_sec=86400)
+            except FetchError as e:
+                log.warning("%s", e)
+                continue
+            ids = parse_horse_race_ids(html)
+            if max_races:
+                ids = ids[:max_races]
+            todo += [r for r in ids if r not in done and r not in todo]
+        self.progress(f"出走馬 {len(horse_ids)} 頭の過去レースのうち {len(todo)} レースを取得します")
+        n = 0
+        for rid in todo:
+            if self.stop_requested:
+                break
+            if self.collect_one_result(rid):
+                n += 1
+        return {"horses": len(horse_ids), "races_new": n, "races_todo": len(todo)}
+
+    def entrant_horse_ids(self, date: str, venue: str | None = None, race_no: int | None = None) -> list[str]:
+        """その日の出馬表から出走馬のIDを集める（競馬場・R番号で絞れる）。"""
+        from .constants import VENUE_CODE_BY_NAME
+        ids = self.upcoming_race_ids(date)
+        if venue:
+            ids = [r for r in ids if r[4:6] == VENUE_CODE_BY_NAME.get(venue, venue)]
+        if race_no:
+            ids = [r for r in ids if int(r[10:12]) == race_no]
+        out = []
+        for rid in ids:
+            card = self.fetch_racecard(rid, date)
+            out += [e["horse_id"] for e in card["entries"] if e.get("horse_id") and not e.get("cancelled")]
+        return out
 
     # ---------- 当日の出馬表 ----------
     def fetch_racecard(self, race_id: str, date: str | None = None) -> dict:

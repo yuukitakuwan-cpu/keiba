@@ -3,7 +3,22 @@ from __future__ import annotations
 
 import re
 
+from ..constants import is_jra_race_id
 from .common import id_from_href, norm, soup
+
+
+def parse_horse_race_ids(html: str) -> list[str]:
+    """db.netkeiba.com/horse/result/<id>/（戦績ページ）→ その馬が走った JRA のレースID（新しい順）。"""
+    s = soup(html)
+    t = s.select_one("table.db_h_race_results")
+    if t is None:
+        return []
+    out = []
+    for a in t.select("a[href]"):
+        m = re.search(r"/race/(\d{12})/", a["href"])
+        if m and is_jra_race_id(m.group(1)) and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
 
 
 def parse_horse_profile(html: str, horse_id: str) -> dict:

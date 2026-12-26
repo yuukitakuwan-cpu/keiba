@@ -125,3 +125,12 @@ def test_odds_placeholders_are_dropped():
     j["status"] = "result"
     win = {r["combination"]: r["odds"] for r in parse_odds_json(json.dumps(j), 1)["rows"]}
     assert win["1"] == 999.9
+
+
+def test_horse_race_ids():
+    from keiba.parsers.horse import parse_horse_race_ids
+    html = """<table class="db_h_race_results"><tr><th>日付</th></tr>
+    <tr><td><a href="/race/202605050812/">ジャパンC</a></td></tr>
+    <tr><td><a href="/race/2025J0033009/">海外</a></td></tr>
+    <tr><td><a href="/race/202605041111/">天皇賞</a><a href="/race/202605050812/">x</a></td></tr></table>"""
+    assert parse_horse_race_ids(html) == ["202605050812", "202605041111"]

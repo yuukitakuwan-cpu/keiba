@@ -136,6 +136,17 @@ def cmd_weekly(a) -> None:
     print(f"レポート: {weekly()}")
 
 
+def cmd_history(a) -> None:
+    from .collect import Collector
+    from .config import load_config
+    col = Collector(load_config(a.config))
+    hids = col.entrant_horse_ids(a.date, a.venue, a.race)
+    stats = col.collect_horse_history(hids, max_races=a.max_races)
+    if not a.no_horses:
+        stats["horse_details"] = col.collect_horse_details(horse_ids=hids)
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+
+
 def cmd_reparse(a) -> None:
     from .collect import Collector
     from .config import load_config
@@ -196,6 +207,14 @@ def main(argv=None) -> None:
 
     w = sub.add_parser("weekly", help="結果の取り込み→答え合わせ→再学習（日曜の夜用）")
     w.set_defaults(func=cmd_weekly)
+
+    hs = sub.add_parser("history", help="その日の出走馬の過去レースをまとめて取得する（大きいレースの前に）")
+    hs.add_argument("--date", required=True, help="開催日 YYYY-MM-DD")
+    hs.add_argument("--venue", help="競馬場（省略時は全場）")
+    hs.add_argument("--race", type=int, help="R番号（省略時は全レース）")
+    hs.add_argument("--max-races", type=int, help="1頭あたり新しい順に何レースまで取るか")
+    hs.add_argument("--no-horses", action="store_true", help="馬の血統・プロフィールを取らない")
+    hs.set_defaults(func=cmd_history)
 
     rp = sub.add_parser("reparse", help="キャッシュ済みの結果ページを読み直す（通信しない）")
     rp.set_defaults(func=cmd_reparse)
