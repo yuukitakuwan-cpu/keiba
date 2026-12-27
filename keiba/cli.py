@@ -236,9 +236,12 @@ def cmd_news_backfill(a) -> None:
     nc = NewsCollector(col, window_days=a.days)
     grades = tuple(a.grades.split(","))
     races = db.read_sql(col.engine, "select race_id, date, race_name, grade from races where date between :s and :e "
-                                    "order by date", {"s": a.start, "e": a.end})
+                                    "order by date desc", {"s": a.start, "e": a.end})
     races = races[races["grade"].isin(grades)]
+    from .news import NEWS_DIR
     for r in races.itertuples():
+        if a.skip_existing and (NEWS_DIR / "features" / f"{r.race_id}.csv").exists():
+            continue
         df = nc.race_features(r.race_id, r.date)
         save_features(df)
         print(f"{r.date} {r.race_name}: {int((df['n_articles'] > 0).sum())}/{len(df)} 頭に記事", flush=True)
@@ -372,6 +375,7 @@ def main(argv=None) -> None:
     nb.add_argument("--end", required=True)
     nb.add_argument("--grades", default="G1,G2,G3")
     nb.add_argument("--days", type=int, default=14)
+    nb.add_argument("--skip-existing", action="store_true", help="news/features に CSV があるレースは飛ばす")
     nb.set_defaults(func=cmd_news_backfill)
 
     ne = sub.add_parser("news-eval", help="ニュース特徴量が結果を当てていたかを確かめる")
