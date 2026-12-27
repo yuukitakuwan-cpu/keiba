@@ -78,6 +78,12 @@ def parse_search(raw: str) -> list[tuple[int, str]]:
     return uniq
 
 
+def parse_total(raw: str) -> int | None:
+    """検索APIの応答にある全件数（data-count）。"""
+    m = re.search(r'data-count=\\*"(\d+)', raw)
+    return int(m.group(1)) if m else None
+
+
 def parse_article(html: str, no: int) -> Article:
     soup = BeautifulSoup(html, "html.parser")
     body = soup.select_one(".NewsArticle_Body")
@@ -129,6 +135,7 @@ class NewsCollector:
         self.window_days = window_days
         self.pages = pages
         self._cal: dict[int, dt.datetime] = {}  # 記事番号 → 公開日時（取った記事から）
+        self._range: tuple[int, int] | None = None  # 過去のレースで使う記事番号の範囲
 
     def _card(self, race_id: str, race_date: str) -> dict:
         """出馬表。過去のレースは DB（結果）から作る。"""
@@ -138,16 +145,56 @@ class NewsCollector:
                 return card
         return self.col.fetch_racecard(race_id, race_date)
 
-    def search_pages(self, keyword: str, max_pages: int):
+    def _search_url(self, keyword: str, page: int) -> str:
+        return (f"{NEWS_BASE}?pid=api_get_news_search&input=UTF-8&output=json&limit=30"
+                f"&page={page}&keyword={up.quote(keyword)}")
+
+    def search_page(self, keyword: str, page: int) -> tuple[list[tuple[int, str]], int | None]:
+        # 検索結果は日々変わるので1日だけキャッシュ
+        raw = self.fetcher.get_html(self._search_url(keyword, page), max_age_sec=86400)
+        return parse_search(raw), parse_total(raw)
+
+    def search_pages(self, keyword: str, max_pages: int, first: int = 1):
         """検索結果を1ページ（30件）ずつ返す（新しい記事から）。"""
-        for page in range(1, max_pages + 1):
-            url = (f"{NEWS_BASE}?pid=api_get_news_search&input=UTF-8&output=json&limit=30"
-                   f"&page={page}&keyword={up.quote(keyword)}")
-            # 検索結果は日々変わるので1日だけキャッシュ
-            got = parse_search(self.fetcher.get_html(url, max_age_sec=86400))
+        for page in range(first, first + max_pages):
+            got, _ = self.search_page(keyword, page)
             yield got
             if len(got) < 30:
                 return
+
+    def published_at(self, no: int) -> dt.datetime | None:
+        """記事番号の公開日時。記事が無い番号は近くの番号で代用する。"""
+        for k in range(6):
+            try:
+                a = self.article(no - k)
+            except Exception:  # noqa: BLE001
+                continue
+            if a.published:
+                return a.published
+        return None
+
+    def no_at(self, when: dt.datetime, lo: int, hi: int) -> int:
+        """公開日時が when 以下になる最大の記事番号（二分探索）。"""
+        while hi - lo > 20:
+            mid = (lo + hi) // 2
+            t = self.published_at(mid)
+            if t is None or t > when:
+                hi = mid
+            else:
+                lo = mid
+        return lo
+
+    def first_page_before(self, keyword: str, no_max: int, total: int) -> int:
+        """検索結果で、記事番号が no_max 以下の記事が始まるページ（二分探索）。"""
+        lo, hi = 1, max(1, (total + 29) // 30)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            got, _ = self.search_page(keyword, mid)
+            if got and min(n for n, _ in got) > no_max:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
 
     def search(self, keyword: str) -> list[tuple[int, str]]:
         return [x for page in self.search_pages(keyword, self.pages) for x in page]
@@ -181,8 +228,17 @@ class NewsCollector:
         start = cutoff - dt.timedelta(days=self.window_days)
         slack = dt.timedelta(days=1)
         arts = []
-        for page in self.search_pages(name, max_pages or self.pages):
+        first = 1
+        if self._range:  # 過去のレース：締め切りの記事番号より古い記事が始まるページから読む
+            got, total = self.search_page(name, 1)
+            if total and got and min(n for n, _ in got) > self._range[1]:
+                first = self.first_page_before(name, self._range[1], total)
+        for page in self.search_pages(name, max_pages or self.pages, first=first):
+            if self._range and page and max(n for n, _ in page) < self._range[0]:
+                return arts
             for no, _title in sorted(page, reverse=True):
+                if self._range and not (self._range[0] <= no <= self._range[1]):
+                    continue
                 est = self.estimate(no)
                 if est is not None and est > cutoff + slack:
                     continue
@@ -204,6 +260,17 @@ class NewsCollector:
     def race_features(self, race_id: str, race_date: str, cutoff: dt.datetime | None = None) -> pd.DataFrame:
         card = self._card(race_id, race_date)
         cutoff = cutoff or default_cutoff(race_date)
+        self._range = None
+        if cutoff < dt.datetime.now() - dt.timedelta(days=2):
+            # 締め切りと窓の始まりに当たる記事番号を先に探す（検索結果の奥を全部読まずに済む）
+            got, _ = self.search_page(card["entries"][0].get("horse_name") or "競馬", 1)
+            top = max((n for n, _ in got), default=0)
+            if top:
+                start = cutoff - dt.timedelta(days=self.window_days)
+                lo = max(1, top - 200_000)
+                n_cut = self.no_at(cutoff, lo, top)
+                n_start = self.no_at(start, lo, n_cut)
+                self._range = (n_start, n_cut + 20)
         rows = []
         for e in card["entries"]:
             if e.get("cancelled"):
