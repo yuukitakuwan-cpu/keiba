@@ -305,3 +305,31 @@ EXPERIMENTS["surprise"] = ("前走の人気と着順のずれ（市場が前走�
 EXPERIMENTS["weight"] = ("ベスト体重との差（好走時の平均体重・過去の最大最小との差）", add_weight_best, WEIGHT_FEATURES)
 EXPERIMENTS["layoff"] = ("休み明け何走目（叩き2走目の通説）", add_layoff, LAYOFF_FEATURES)
 EXPERIMENTS["travel"] = ("遠征（美浦・栗東の所属と競馬場、調教師の遠征成績）", add_travel, TRAVEL_FEATURES)
+
+
+# ------------------------------------------------------------------ 10. ニュース（重賞のみ。keiba/news.py が集めた news/features/*.csv）
+NEWS_FEATURES = ["news_n_articles", "news_tone", "news_pos", "news_neg", "news_oikiri"]
+_OIKIRI = {"S": 4, "A": 3, "B": 2, "C": 1, "D": 0}
+
+
+def add_news(df: pd.DataFrame) -> pd.DataFrame:
+    """重賞の出走馬のニュース（直前の金曜21時までの記事）の件数・好材料/不安材料の語数・追い切り評価。
+    ニュースを集めていないレースは欠損（NaN）のまま。"""
+    from .news import load_features
+    nf = load_features()
+    if nf.empty:
+        for c in NEWS_FEATURES:
+            df[c] = np.nan
+        return df
+    nf = nf.astype({"race_id": str, "horse_id": str}).drop_duplicates(["race_id", "horse_id"], keep="last")
+    nf = pd.DataFrame({
+        "race_id": nf["race_id"], "horse_id": nf["horse_id"],
+        "news_n_articles": nf["n_articles"].astype(float), "news_tone": nf["tone"].astype(float),
+        "news_pos": nf["n_pos"].astype(float), "news_neg": nf["n_neg"].astype(float),
+        "news_oikiri": nf["追い切り評価"].astype(str).str.strip().str.upper().map(_OIKIRI),
+    })
+    df = df.drop(columns=[c for c in NEWS_FEATURES if c in df], errors="ignore")
+    return df.astype({"race_id": str, "horse_id": str}).merge(nf, on=["race_id", "horse_id"], how="left")
+
+
+EXPERIMENTS["news"] = ("ニュース（重賞のみ：記事数・好材料/不安材料・追い切り評価）", add_news, NEWS_FEATURES)

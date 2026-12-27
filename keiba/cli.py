@@ -192,6 +192,66 @@ def cmd_odds_watch(a) -> None:
     print(json.dumps(watch_day(a.date, load_config(a.config)), ensure_ascii=False))
 
 
+def cmd_news(a) -> None:
+    """その日の重賞（または指定レース）の出走馬のニュースを集めて news/features/ に保存する。"""
+    from .collect import Collector
+    from .config import load_config
+    from .news import NewsCollector, graded_races, save_features
+    col = Collector(load_config(a.config))
+    nc = NewsCollector(col, window_days=a.days)
+    targets = [(a.race_id, "")] if a.race_id else graded_races(col, a.date)
+    if not targets:
+        print("この日の重賞が見つかりません")
+    for rid, name in targets:
+        df = nc.race_features(rid, a.date)
+        path = save_features(df)
+        print(f"{rid} {name}: {int((df['n_articles'] > 0).sum())}/{len(df)} 頭に記事 → {path}")
+
+
+def cmd_news_show(a) -> None:
+    """news/features/{race_id}.csv の各馬について、記事の見出しと馬名を含む文を表示する（読んで記入する用）。"""
+    import pandas as pd
+    from .collect import Collector
+    from .config import load_config
+    from .news import NEWS_DIR, NewsCollector, sentences_with
+    col = Collector(load_config(a.config))
+    nc = NewsCollector(col)
+    df = pd.read_csv(NEWS_DIR / "features" / f"{a.race_id}.csv", dtype=str).fillna("")
+    for r in df.itertuples():
+        print(f"\n=== {r.horse_no} {r.name}（記事 {r.n_articles}・好 {r.n_pos}・不安 {r.n_neg}）")
+        for no in r.article_nos.split():
+            art = nc.article(int(no))
+            print(f"- [{no}] {art.published:%m/%d %H:%M} {art.title}")
+            for sent in sentences_with(art.body, r.name)[: a.max_sents]:
+                print(f"    {sent.strip()[:200]}")
+
+
+def cmd_news_backfill(a) -> None:
+    """DB にある過去の重賞について、当時（直前の金曜21時まで）のニュースを集める。"""
+    from . import db
+    from .collect import Collector
+    from .config import load_config
+    from .news import NewsCollector, save_features
+    col = Collector(load_config(a.config))
+    nc = NewsCollector(col, window_days=a.days)
+    grades = tuple(a.grades.split(","))
+    races = db.read_sql(col.engine, "select race_id, date, race_name, grade from races where date between :s and :e "
+                                    "order by date", {"s": a.start, "e": a.end})
+    races = races[races["grade"].isin(grades)]
+    for r in races.itertuples():
+        df = nc.race_features(r.race_id, r.date)
+        save_features(df)
+        print(f"{r.date} {r.race_name}: {int((df['n_articles'] > 0).sum())}/{len(df)} 頭に記事", flush=True)
+
+
+def cmd_news_eval(a) -> None:
+    from .collect import Collector
+    from .config import load_config
+    from .news import evaluate, load_features
+    col = Collector(load_config(a.config))
+    print(json.dumps(evaluate(load_features(), col.engine), ensure_ascii=False, indent=2, default=str))
+
+
 def cmd_history(a) -> None:
     from .collect import Collector
     from .config import load_config
@@ -295,6 +355,27 @@ def main(argv=None) -> None:
     ow = sub.add_parser("odds-watch", help="当日ずっと動き、各レースの発走30分前・10分前のオッズを保存する")
     ow.add_argument("--date", help="開催日（省略時は今日）")
     ow.set_defaults(func=cmd_odds_watch)
+
+    nw = sub.add_parser("news", help="重賞の出走馬のニュースを集めて news/features/ に保存する（金曜の夜用）")
+    nw.add_argument("--date", required=True, help="開催日 YYYY-MM-DD")
+    nw.add_argument("--race-id", help="レースID（省略時はその日の重賞すべて）")
+    nw.add_argument("--days", type=int, default=14, help="何日前までの記事を使うか")
+    nw.set_defaults(func=cmd_news)
+
+    ns = sub.add_parser("news-show", help="集めたニュースの見出しと該当する文を表示する（記入用）")
+    ns.add_argument("--race-id", required=True)
+    ns.add_argument("--max-sents", type=int, default=4, help="記事1本あたり何文まで出すか")
+    ns.set_defaults(func=cmd_news_show)
+
+    nb = sub.add_parser("news-backfill", help="過去の重賞のニュースを当時の締め切りで集める")
+    nb.add_argument("--start", required=True)
+    nb.add_argument("--end", required=True)
+    nb.add_argument("--grades", default="G1,G2,G3")
+    nb.add_argument("--days", type=int, default=14)
+    nb.set_defaults(func=cmd_news_backfill)
+
+    ne = sub.add_parser("news-eval", help="ニュース特徴量が結果を当てていたかを確かめる")
+    ne.set_defaults(func=cmd_news_eval)
 
     hs = sub.add_parser("history", help="その日の出走馬の過去レースをまとめて取得する（大きいレースの前に）")
     hs.add_argument("--date", required=True, help="開催日 YYYY-MM-DD")

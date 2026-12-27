@@ -96,7 +96,23 @@ python -m keiba backtest     バックテスト（--start、--step 学習し直�
 python -m keiba predict      レース予想（--date --venue --race --budget）
 python -m keiba auto-predict その日の全レースを予想して保存
 python -m keiba weekly       週次処理（取り込み→答え合わせ→再学習）
+python -m keiba news         重賞の出走馬のニュースを集める（--date、--race-id）
+python -m keiba news-backfill 過去の重賞のニュースを当時の締め切りで集める（--start --end）
+python -m keiba news-eval    ニュースが結果を当てていたか（オッズとの比較）
+python -m keiba news-show    集めた記事の見出しと馬名を含む文を表示（--race-id）
 ```
+
+### ニュースの取り込み（重賞のみ・毎週金曜の夜）
+
+クラウド側の Claude が毎週金曜の夜に、その週末の重賞の出走馬のニュースを news.netkeiba.com から集め、
+`news/features/{race_id}.csv`（1頭1行）を GitHub に上げます。PC では `git pull` で受け取ります。
+
+- 数えた列：記事数、好材料の語数・不安材料の語数、tone（−1〜1。プラスほど好材料が多い）
+- 人が読んで付ける列：追い切り評価（S/A/B/C）、陣営の調子、好材料、不安材料、メモ（Claude が記事を読んで記入）
+- 未来の情報は使いません：記事の公開日時が「レース直前の金曜21時」より前のものだけを数えます
+- 記事の本文は Git に上げません（ローカルのキャッシュだけ）。上げるのは数えた結果・記事番号・メモだけです
+- 効くかどうかは `python -m keiba news-eval` と、エッジ探索の `news` 実験（`python -m keiba edge --exp news`）で確かめます。
+  効くと分かるまでは、モデルには入れず画面の参考情報にとどめます
 
 ## 6. しくみの説明
 
