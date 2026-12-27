@@ -309,7 +309,7 @@ EXPERIMENTS["travel"] = ("遠征（美浦・栗東の所属と競馬場、調教
 
 # ------------------------------------------------------------------ 10. ニュース（重賞のみ。keiba/news.py が集めた news/features/*.csv）
 NEWS_FEATURES = ["news_n_articles", "news_tone", "news_pos", "news_neg", "news_oikiri"]
-_OIKIRI = {"S": 4, "A": 3, "B": 2, "C": 1, "D": 0}
+_OIKIRI = {"S": 4, "G": 4, "A": 3, "B": 2, "C": 1, "D": 0}  # G はスポーツ報知の最高評価
 
 
 def add_news(df: pd.DataFrame) -> pd.DataFrame:

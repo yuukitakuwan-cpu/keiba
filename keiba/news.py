@@ -94,6 +94,15 @@ def parse_article(html: str, no: int) -> Article:
     return Article(no=no, title=title, published=published, body=text, horse_ids=hids)
 
 
+def parse_training_grades(text: str) -> dict[str, str]:
+    """スポーツ報知の「【調教評価】 馬名 G 馬名 A …」の一覧 → {馬名: 評価}。G が最高、次に A・B・C。"""
+    out = {}
+    for block in re.findall(r"【調教評価】(.*?)(?:スポーツ報知|【|$)", text, flags=re.S):
+        for name, grade in re.findall(r"([^\s\d（）()【】]+)\s+([GSABCD])(?=\s|$)", block):
+            out[name] = grade
+    return out
+
+
 def sentences_with(text: str, name: str) -> list[str]:
     return [s for s in re.split(r"(?<=[。！？!?])", text) if name in s]
 
@@ -150,16 +159,17 @@ class NewsCollector:
         return a
 
     def estimate(self, no: int) -> dt.datetime | None:
-        """記事番号から公開日時を見積もる（取った記事の番号と日時から直線で）。番号は時間とともに増える。"""
+        """記事番号から公開日時を見積もる（取った記事の番号と日時の間を直線で）。番号は時間とともに増える。
+        取った範囲の外は見積もらない（外挿は外れやすいため）。"""
         if len(self._cal) < 2:
             return None
         nos = sorted(self._cal)
-        lo = max((n for n in nos if n <= no), default=nos[0])
-        hi = min((n for n in nos if n >= no), default=nos[-1])
-        if lo == hi:
-            lo, hi = (nos[0], nos[-1]) if no < nos[0] or no > nos[-1] else (lo, hi)
-            if lo == hi:
-                return self._cal[lo]
+        if no < nos[0] or no > nos[-1]:
+            return None
+        if no in self._cal:
+            return self._cal[no]
+        i = next(k for k, n in enumerate(nos) if n > no)
+        lo, hi = nos[i - 1], nos[i]
         t0, t1 = self._cal[lo], self._cal[hi]
         return t0 + (t1 - t0) * ((no - lo) / (hi - lo))
 
@@ -177,7 +187,7 @@ class NewsCollector:
                 if est is not None and est > cutoff + slack:
                     continue
                 if est is not None and est < start - slack:
-                    return arts
+                    continue
                 try:
                     a = self.article(no)
                 except Exception as e:  # noqa: BLE001 記事1本の失敗で全体を止めない
@@ -200,9 +210,14 @@ class NewsCollector:
                 continue
             name = e.get("horse_name") or e.get("name") or ""
             # 過去のレースは検索結果の奥まで見る（新しい記事が先に並ぶため）
-            deep = 40 if cutoff < dt.datetime.now() - dt.timedelta(days=7) else None
+            deep = 40 if cutoff < dt.datetime.now() - dt.timedelta(days=2) else None
             arts = self.horse_articles(name, cutoff, max_pages=deep) if name else []
             sents = [s for a in arts for s in sentences_with(a.title + "。" + a.body, name)]
+            grade, grade_src = "", ""
+            for a in sorted(arts, key=lambda x: x.published):  # 新しい評価で上書き
+                g = parse_training_grades(a.body).get(name)
+                if g:
+                    grade, grade_src = g, f"調教評価(スポーツ報知) 記事{a.no}"
             pos, neg = count_terms(sents)
             rows.append({
                 "race_id": race_id, "date": race_date, "race_name": card["race"].get("race_name"),
@@ -211,6 +226,7 @@ class NewsCollector:
                 "tone": round((pos - neg) / (pos + neg + 1), 3),
                 "latest": max((a.published for a in arts), default=None),
                 "article_nos": " ".join(str(a.no) for a in arts),
+                "追い切り評価": grade, "メモ": grade_src,
             })
         df = pd.DataFrame(rows)
         for c in FEATURE_COLUMNS:

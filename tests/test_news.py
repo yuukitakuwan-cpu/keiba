@@ -58,4 +58,9 @@ def test_estimate_interpolates_publish_time():
     nc = news.NewsCollector.__new__(news.NewsCollector)
     nc._cal = {100: dt.datetime(2026, 12, 1), 200: dt.datetime(2026, 12, 11)}
     assert nc.estimate(150) == dt.datetime(2026, 12, 6)
-    assert nc.estimate(250) == dt.datetime(2026, 12, 16)  # 範囲の外は両端の傾きで延ばす
+    assert nc.estimate(250) is None  # 取った範囲の外は見積もらない
+
+
+def test_parse_training_grades():
+    text = "（馬トク取材班） 【調教評価】 レガレイラ G クロワデュノール A ロブチェン B スポーツ報知 ほかの文"
+    assert news.parse_training_grades(text) == {"レガレイラ": "G", "クロワデュノール": "A", "ロブチェン": "B"}
