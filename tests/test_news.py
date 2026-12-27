@@ -64,3 +64,15 @@ def test_estimate_interpolates_publish_time():
 def test_parse_training_grades():
     text = "（馬トク取材班） 【調教評価】 レガレイラ G クロワデュノール A ロブチェン B スポーツ報知 ほかの文"
     assert news.parse_training_grades(text) == {"レガレイラ": "G", "クロワデュノール": "A", "ロブチェン": "B"}
+
+
+def test_no_at_skips_runs_of_missing_articles():
+    nc = news.NewsCollector.__new__(news.NewsCollector)
+    base = dt.datetime(2026, 9, 1)
+    missing = set(range(5000, 5040))  # 40番続く欠番
+
+    def published_at(no):
+        return None if no in missing else base + dt.timedelta(minutes=no)
+    nc.published_at = published_at
+    when = base + dt.timedelta(minutes=7000)
+    assert abs(nc.no_at(when, 1, 10000) - 7000) <= 20

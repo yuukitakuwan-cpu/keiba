@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 
 NEWS_BASE = "https://news.netkeiba.com/"
 NEWS_DIR = Path("news")
+NO_SLACK = 1500  # 過去のレースで読む記事番号の範囲に足す余裕
 
 # 馬名を含む文の中で数える語。誤検出を減らすため、短すぎる語・一般的すぎる語は入れない
 POSITIVE = ["好調", "絶好調", "上積み", "良化", "上向き", "仕上がりは万全", "万全", "上々", "抜群", "文句なし",
@@ -177,7 +178,11 @@ class NewsCollector:
         """公開日時が when 以下になる最大の記事番号（二分探索）。"""
         while hi - lo > 20:
             mid = (lo + hi) // 2
-            t = self.published_at(mid)
+            t = None
+            for probe in range(mid, max(lo, mid - 60), -7):  # 欠番が続く所は、さらに前の番号で代わりに見る
+                t = self.published_at(probe)
+                if t is not None:
+                    break
             if t is None or t > when:
                 hi = mid
             else:
@@ -226,7 +231,7 @@ class NewsCollector:
         記事番号は新しいほど大きい。番号から見積もった日時が窓の外の記事は取りに行かず、
         窓より古い記事が出たらそこで止める（過去のレースでも、取る記事を窓の中だけに絞れる）。"""
         start = cutoff - dt.timedelta(days=self.window_days)
-        slack = dt.timedelta(days=1)
+        slack = dt.timedelta(days=3)  # 番号からの日時の見積もりは公開順のずれで外れることがある
         arts = []
         first = 1
         if self._range:  # 過去のレース：締め切りの記事番号より古い記事が始まるページから読む
@@ -252,6 +257,8 @@ class NewsCollector:
                 if a.published is None:
                     continue
                 if a.published < start:
+                    if self._range:  # 過去のレースは番号の範囲で止める（公開順のずれで古い記事が混ざっても続ける）
+                        continue
                     return arts
                 if a.published <= cutoff and (name in a.body or name in a.title):
                     arts.append(a)
@@ -270,7 +277,8 @@ class NewsCollector:
                 lo = max(1, top - 200_000)
                 n_cut = self.no_at(cutoff, lo, top)
                 n_start = self.no_at(start, lo, n_cut)
-                self._range = (n_start, n_cut + 20)
+                # 記事番号は公開順と少しずれる（下書き時に番号が付くため、数百番前後する）ので、両端に余裕を持たせる
+                self._range = (max(1, n_start - NO_SLACK), n_cut + NO_SLACK)
         rows = []
         for e in card["entries"]:
             if e.get("cancelled"):
