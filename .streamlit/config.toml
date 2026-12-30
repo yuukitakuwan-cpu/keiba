@@ -1,0 +1,9 @@
+[theme]
+primaryColor = "#2a78d6"
+baseRadius = "0.6rem"
+
+[server]
+runOnSave = false
+
+[browser]
+gatherUsageStats = false

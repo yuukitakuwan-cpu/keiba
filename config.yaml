@@ -1,0 +1,128 @@
+# 競馬予想・分析アプリ 設定ファイル
+# パスはこのファイルがあるフォルダからの相対パスです。
+
+database:
+  # SQLite のファイル。PostgreSQL に移すときは url を
+  #   postgresql+psycopg://user:pass@localhost/keiba
+  # のように書き換えます（SQLAlchemy の接続URL）。
+  url: sqlite:///data/keiba.db
+
+scraper:
+  # リクエストの最小間隔（秒）。2秒未満は設定しても2秒に切り上げます。
+  min_interval_sec: 3.0
+  # 間隔に加えるランダムな揺らぎ（秒）
+  jitter_sec: 1.0
+  timeout_sec: 30
+  max_retries: 4
+  user_agent: "Mozilla/5.0 (personal keiba research; low-frequency)"
+  cache_dir: data/cache
+  # 確定オッズ（単勝・複勝・馬連・ワイド・三連複）を取得するのは、
+  # この日付以降のレースだけにします（取得量が多いため）。
+  # バックテストで馬連・ワイド・三連複の期待値を使う場合に必要です。
+  final_odds_since: "2024-01-01"
+  # 馬の詳細（プロフィール・血統）を取得するかどうか
+  fetch_horse_details: true
+  # 騎手のプロフィール（所属）を取得するかどうか
+  fetch_jockey_details: true
+
+collect:
+  # 期間を指定しないで collect を実行したときに取得する年数
+  default_years: 5
+
+model:
+  dir: data/models
+  # 検証に使う直近期間（月）。この期間より前で学習し、この期間で評価します。
+  valid_months: 6
+  # 新しいモデルを採用する条件：検証の logloss(複勝) が「今のモデルの検証成績 + この値」以下
+  adopt_tolerance: 0.002
+  # 学習データがこれより少ないと警告する
+  min_train_races: 300
+  # バックテスト（walk-forward）で毎回学習する木の数
+  walk_forward_trees: 300
+  # 着順を学習するランキングモデル（予想着順・印の並びに使う）
+  # オッズ入りの勝率モデル（買い目の判断用。予想着順・印には使わない）
+  market_model:
+    enabled: true
+  rank:
+    enabled: true
+    label: linear        # linear=全馬の並びを同じ重さで / graded=上位5頭を重視
+    # 予想着順は「ランキングの点数」と「単勝オッズ」を混ぜて決める（オッズの比率）
+    market_weight: 0.6
+  lightgbm:
+    n_estimators: 600
+    learning_rate: 0.03
+    num_leaves: 31
+    min_child_samples: 40
+    subsample: 0.8
+    subsample_freq: 1
+    colsample_bytree: 0.8
+    reg_lambda: 1.0
+
+stats:
+  # この出走数未満の集計結果には「参考値」の注意を付けます
+  min_runs_warning: 30
+
+predict:
+  # 予想のときに読む過去データの開始日（全期間だと1レース数分かかるため）。学習は全期間を使う
+  history_since: "2012-01-01"
+
+betting:
+  # 買い目の決め方
+  #   market_win … オッズ入りモデルの勝率で、単勝の期待値が高い馬を同額で買う（既定）
+  #                2011〜2026年の walk-forward で回収率が100%を超えた買い方。
+  #                ただし確定オッズで判断した結果なので、実際は下がる可能性があります。
+  #   kelly      … 単勝・複勝・馬連・ワイド・三連複を 1/4 ケリーで配分（以前の買い方）
+  strategy: market_win
+  # market_win で買う券種。単勝の期待値が高い馬（軸）から広げる（keiba/multibet.py のルール）。
+  # 2019〜2024年 / 2025年の回収率：単勝 111%/99%、複勝 112%/111%、ワイド 109%/118%、三連複 109%/122%
+  bet_types: [単勝, 複勝, ワイド, 三連複]
+  market_win:
+    min_ev: 1.2      # 期待値（勝率×オッズ）がこれ以上
+    max_odds: 20     # 単勝オッズがこれ以下
+    min_prob: 0.05   # 勝率がこれ以上
+    stake: 100       # 1点の金額（円）
+  # 1日の予算の配り方（画面の「今日の予想」）。ケリーの割合で配り、1点は予算の 30% まで
+  day_plan:
+    max_share_per_bet: 0.3
+    unit: 100            # 100円単位
+    watch_min_ev: 0.9    # 期待値がこれ以上なら「注目（オッズ次第で買い）」に出す
+    # 買い候補がこの点数に届かない日は「準候補」（その日の reserve_type で期待値が高い買い目・最低額）で補う。0 で補わない。
+    min_per_day: 3
+    # 準候補の券種：ワイド / 複勝 / 三連複 / 単勝（補った分の回収率は keiba/multibet.py の RESERVE の説明を参照）
+    reserve_type: ワイド
+  # ケリー基準に掛ける割合（0.25 = 1/4ケリー）
+  kelly_fraction: 0.25
+  # 期待値がこの値を超えた買い目だけを候補にします
+  min_expected_value: 1.05
+  # 1点あたりの最小購入額（円）
+  min_bet: 100
+  # 1レースで予算のうち使う上限の割合
+  max_race_exposure: 0.5
+  # 買い目候補にする最大点数（券種ごと）
+  max_tickets_per_type: 5
+  # 当たる確率がこれ未満の買い目は候補にしない（穴馬の過大評価を防ぐ）
+  min_prob:
+    単勝: 0.04
+    複勝: 0.15
+    馬連: 0.015
+    ワイド: 0.04
+    三連複: 0.006
+  # 期待値の計算には「モデルの勝率」と「単勝オッズから出した勝率」を合成した確率を使います。
+  # 合成の比率は学習のたびに検証データから自動で決めます（モデルに保存）。
+  # ここに数値（0〜1、1=モデルだけ）を書くと、その値で固定します。
+  market_alpha: auto
+
+jravan:
+  # この日付より前のレースは、馬連・ワイド・三連複の確定オッズを DB に入れない（量が多すぎるため）。
+  # 単勝・複勝のオッズと払戻は全期間入れる。
+  combo_odds_since: "2019-01-01"
+
+weekly:
+  # 毎週日曜に「答え合わせ→再学習」の対象にする期間（日）
+  lookback_days: 8
+  report_dir: data/reports
+
+odds:
+  # 当日の最新オッズの取り方：jravan（JRA-VAN の速報オッズ。回数の制限なし・発表時刻つき）/ netkeiba（1日5回まで、
+  # それを超えると20〜45分前の値）。jravan で取れなかった券種（馬単・三連単など）は netkeiba から取る
+  live_source: jravan
